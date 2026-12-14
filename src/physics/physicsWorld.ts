@@ -1,0 +1,538 @@
+import RAPIER from '@dimforge/rapier3d-compat';
+import * as THREE from 'three';
+import { StaticBoxCollider } from '../world/citadelArena';
+
+export interface KinematicAgentBody {
+  id: string;
+  body: RAPIER.RigidBody | null;
+  collider: RAPIER.Collider | null;
+  controller: RAPIER.KinematicCharacterController | null;
+  radius: number;
+  halfHeight: number;
+  footOffset: number; // distance from capsule center to feet bottom
+  position: THREE.Vector3; // feet position in world space
+  prevPosition: THREE.Vector3;
+  velocity: THREE.Vector3;
+  grounded: boolean;
+  coyoteTimer: number;
+  wasGrounded: boolean;
+  landImpact: number;
+}
+
+export class PhysicsWorld {
+  public readonly world: RAPIER.World | null;
+  public readonly collisionMesh: THREE.Mesh;
+  private readonly boxColliders: StaticBoxCollider[];
+  private readonly raycaster = new THREE.Raycaster();
+  private readonly agents = new Map<string, KinematicAgentBody>();
+
+  private constructor(
+    world: RAPIER.World | null,
+    boxColliders: StaticBoxCollider[],
+    collisionMesh: THREE.Mesh
+  ) {
+    this.world = world;
+    this.boxColliders = boxColliders;
+    this.collisionMesh = collisionMesh;
+    (this.raycaster as THREE.Raycaster & { firstHitOnly?: boolean }).firstHitOnly = true;
+  }
+
+  public static async create(
+    boxColliders: StaticBoxCollider[],
+    collisionMesh: THREE.Mesh
+  ): Promise<PhysicsWorld> {
+    let world: RAPIER.World | null = null;
+    try {
+      await RAPIER.init();
+      world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
+      for (const box of boxColliders) {
+        const desc = RAPIER.ColliderDesc.cuboid(box.hx, box.hy, box.hz)
+          .setTranslation(box.cx, box.cy, box.cz)
+          .setFriction(0.6)
+          .setRestitution(0.0);
+        world.createCollider(desc);
+      }
+    } catch {
+      // Fallback cleanly to deterministic 60 Hz swept AABB/BVH capsule solver if iframe CSP blocks WASM
+      world = null;
+    }
+
+    return new PhysicsWorld(world, boxColliders, collisionMesh);
+  }
+
+  public createKinematicAgent(
+    id: string,
+    startPos: THREE.Vector3,
+    radius = 0.36,
+    totalHeight = 1.84
+  ): KinematicAgentBody {
+    const halfHeight = Math.max(0.2, (totalHeight - radius * 2) * 0.5);
+    const footOffset = halfHeight + radius;
+
+    let body: RAPIER.RigidBody | null = null;
+    let collider: RAPIER.Collider | null = null;
+    let controller: RAPIER.KinematicCharacterController | null = null;
+
+    if (this.world) {
+      const bodyDesc = RAPIER.RigidBodyDesc.kinematicPositionBased().setTranslation(
+        startPos.x,
+        startPos.y + footOffset,
+        startPos.z
+      );
+      body = this.world.createRigidBody(bodyDesc);
+      const colliderDesc = RAPIER.ColliderDesc.capsule(halfHeight, radius);
+      collider = this.world.createCollider(colliderDesc, body);
+
+      controller = this.world.createCharacterController(0.03);
+      controller.setUp({ x: 0, y: 1, z: 0 });
+      controller.setMaxSlopeClimbAngle((45 * Math.PI) / 180);
+      controller.setMinSlopeSlideAngle((50 * Math.PI) / 180);
+      controller.enableAutostep(0.32, 0.24, true);
+      controller.enableSnapToGround(0.36);
+      controller.setApplyImpulsesToDynamicBodies(false);
+    }
+
+    const agent: KinematicAgentBody = {
+      id,
+      body,
+      collider,
+      controller,
+      radius,
+      halfHeight,
+      footOffset,
+      position: startPos.clone(),
+      prevPosition: startPos.clone(),
+      velocity: new THREE.Vector3(),
+      grounded: true,
+      coyoteTimer: 0.11,
+      wasGrounded: true,
+      landImpact: 0,
+    };
+    this.agents.set(id, agent);
+    return agent;
+  }
+
+  public removeAgent(id: string): void {
+    const agent = this.agents.get(id);
+    if (!agent) return;
+    if (this.world && agent.controller && agent.body) {
+      this.world.removeCharacterController(agent.controller);
+      this.world.removeRigidBody(agent.body);
+    }
+    this.agents.delete(id);
+  }
+
+  public teleportAgent(agent: KinematicAgentBody, pos: THREE.Vector3): void {
+    agent.position.copy(pos);
+    agent.prevPosition.copy(pos);
+    agent.velocity.set(0, 0, 0);
+    if (agent.body) {
+      agent.body.setNextKinematicTranslation({
+        x: pos.x,
+        y: pos.y + agent.footOffset,
+        z: pos.z,
+      });
+      agent.body.setTranslation(
+        { x: pos.x, y: pos.y + agent.footOffset, z: pos.z },
+        true
+      );
+    }
+  }
+
+  public snapshotPrevious(): void {
+    for (const agent of this.agents.values()) {
+      agent.prevPosition.copy(agent.position);
+    }
+  }
+
+  /**
+   * Steps one kinematic agent cleanly at fixed 60 Hz (dt = 1/60) with:
+   * - Crisp ground acceleration/deceleration & 0.36 air control
+   * - 110ms coyote time + snappier 1.65x falling gravity
+   * - Swept Rapier capsule resolution (or deterministic AABB/BVH fallback under strict CSP)
+   */
+  public stepAgent(
+    agent: KinematicAgentBody,
+    desiredDirX: number,
+    desiredDirZ: number,
+    maxSpeed: number,
+    jumpRequested: boolean,
+    jumpSpeed: number,
+    dt: number,
+    externalForce?: THREE.Vector3
+  ): { jumped: boolean; landed: boolean } {
+    let jumped = false;
+    let landed = false;
+
+    const targetVx = desiredDirX * maxSpeed;
+    const targetVz = desiredDirZ * maxSpeed;
+
+    const hasInput = Math.hypot(desiredDirX, desiredDirZ) > 0.01;
+    const accel = agent.grounded ? (hasInput ? 58 : 44) : 18;
+    const maxDelta = accel * dt;
+
+    const dvx = targetVx - agent.velocity.x;
+    const dvz = targetVz - agent.velocity.z;
+    const dvLen = Math.hypot(dvx, dvz);
+    if (dvLen > maxDelta && dvLen > 0.0001) {
+      agent.velocity.x += (dvx / dvLen) * maxDelta;
+      agent.velocity.z += (dvz / dvLen) * maxDelta;
+    } else {
+      agent.velocity.x = targetVx;
+      agent.velocity.z = targetVz;
+    }
+
+    if (externalForce) {
+      agent.velocity.x += externalForce.x * dt;
+      agent.velocity.y += externalForce.y * dt;
+      agent.velocity.z += externalForce.z * dt;
+    }
+
+    // Coyote time grace window (110ms)
+    if (agent.grounded) {
+      agent.coyoteTimer = 0.11;
+    } else {
+      agent.coyoteTimer = Math.max(0, agent.coyoteTimer - dt);
+    }
+
+    if (jumpRequested && agent.coyoteTimer > 0) {
+      agent.velocity.y = jumpSpeed;
+      agent.grounded = false;
+      agent.coyoteTimer = 0;
+      jumped = true;
+    }
+
+    // SI gravity with crisp falling feel (1.65x downward multiplier avoids floatiness)
+    const grav = agent.velocity.y < 0 ? -9.81 * 1.65 : -9.81 * 1.18;
+    agent.velocity.y = Math.max(-28, agent.velocity.y + grav * dt);
+
+    if (agent.controller && agent.collider && agent.body) {
+      const desiredMove = {
+        x: agent.velocity.x * dt,
+        y: agent.velocity.y * dt,
+        z: agent.velocity.z * dt,
+      };
+      agent.controller.computeColliderMovement(
+        agent.collider,
+        desiredMove,
+        RAPIER.QueryFilterFlags.EXCLUDE_KINEMATIC
+      );
+      const corrected = agent.controller.computedMovement();
+      const curT = agent.body.translation();
+      const nextX = curT.x + corrected.x;
+      const nextY = curT.y + corrected.y;
+      const nextZ = curT.z + corrected.z;
+
+      agent.body.setNextKinematicTranslation({ x: nextX, y: nextY, z: nextZ });
+      agent.body.setTranslation({ x: nextX, y: nextY, z: nextZ }, true);
+
+      agent.wasGrounded = agent.grounded;
+      agent.grounded = agent.controller.computedGrounded() && agent.velocity.y <= 0.1;
+
+      if (agent.grounded) {
+        if (!agent.wasGrounded && agent.velocity.y < -3.5) {
+          agent.landImpact = Math.min(1, Math.abs(agent.velocity.y) / 14);
+          landed = true;
+        }
+        agent.velocity.y = Math.max(agent.velocity.y, -0.5);
+      }
+
+      agent.landImpact = Math.max(0, agent.landImpact - dt * 4.5);
+
+      const footY = nextY - agent.footOffset;
+      if (footY < -4) {
+        agent.position.set(0, 0.5, 0);
+        this.teleportAgent(agent, agent.position);
+      } else {
+        agent.position.set(nextX, footY, nextZ);
+      }
+      return { jumped, landed };
+    }
+
+    // Deterministic 60 Hz Swept AABB + BVH Fallback (when iframe CSP blocks WASM)
+    let nx = THREE.MathUtils.clamp(agent.position.x + agent.velocity.x * dt, -26.2, 26.2);
+    let nz = THREE.MathUtils.clamp(agent.position.z + agent.velocity.z * dt, -21.2, 21.2);
+    let ny = agent.position.y + agent.velocity.y * dt;
+    const r = agent.radius;
+    const h = agent.footOffset * 2;
+    const autoStepMax = 0.34;
+
+    // Resolve horizontal collision against solid boxes taller than autoStepMax
+    for (const box of this.boxColliders) {
+      const boxTop = box.cy + box.hy;
+      const boxBot = box.cy - box.hy;
+      if (boxTop <= agent.position.y + autoStepMax || boxBot >= agent.position.y + h) continue;
+      const minX = box.cx - box.hx - r;
+      const maxX = box.cx + box.hx + r;
+      const minZ = box.cz - box.hz - r;
+      const maxZ = box.cz + box.hz + r;
+      if (nx > minX && nx < maxX && nz > minZ && nz < maxZ) {
+        const dxL = nx - minX;
+        const dxR = maxX - nx;
+        const dzT = nz - minZ;
+        const dzB = maxZ - nz;
+        const minPen = Math.min(dxL, dxR, dzT, dzB);
+        if (minPen === dxL) nx = minX;
+        else if (minPen === dxR) nx = maxX;
+        else if (minPen === dzT) nz = minZ;
+        else nz = maxZ;
+      }
+    }
+
+    // BVH downward ground probe + stair auto-step & snap-to-ground
+    const floorY = this.sampleGroundHeight(nx, nz, agent.position.y + 0.45);
+    agent.wasGrounded = agent.grounded;
+    if (ny <= floorY + (agent.grounded ? 0.28 : 0.04) && agent.velocity.y <= 0.15) {
+      if (!agent.wasGrounded && agent.velocity.y < -3.5) {
+        agent.landImpact = Math.min(1, Math.abs(agent.velocity.y) / 14);
+        landed = true;
+      }
+      ny = floorY;
+      agent.velocity.y = 0;
+      agent.grounded = true;
+    } else {
+      agent.grounded = false;
+    }
+
+    agent.landImpact = Math.max(0, agent.landImpact - dt * 4.5);
+    agent.position.set(nx, ny, nz);
+    return { jumped, landed };
+  }
+
+  public stepWorld(): void {
+    this.world?.step();
+  }
+
+  /**
+   * Continuous Collision Detection (CCD) segment sweep against arena BVH geometry.
+   */
+  public sweepWorldSegment(
+    from: THREE.Vector3,
+    to: THREE.Vector3,
+    outHitPoint: THREE.Vector3,
+    outHitNormal: THREE.Vector3
+  ): boolean {
+    const dir = to.clone().sub(from);
+    const dist = dir.length();
+    if (dist < 0.0001) return false;
+    dir.divideScalar(dist);
+
+    this.raycaster.set(from, dir);
+    this.raycaster.near = 0;
+    this.raycaster.far = dist;
+    const hits = this.raycaster.intersectObject(this.collisionMesh, false);
+    if (hits.length === 0) return false;
+    outHitPoint.copy(hits[0].point);
+    if (hits[0].face) {
+      outHitNormal.copy(hits[0].face.normal);
+    } else {
+      outHitNormal.set(0, 1, 0);
+    }
+    return true;
+  }
+
+  /**
+   * Quick line-of-sight raycast (used for audio wall occlusion & AI target visibility).
+   */
+  public hasLineOfSight(from: THREE.Vector3, to: THREE.Vector3): boolean {
+    const dir = to.clone().sub(from);
+    const dist = dir.length();
+    if (dist < 0.05) return true;
+    dir.divideScalar(dist);
+    this.raycaster.set(from, dir);
+    this.raycaster.near = 0.08;
+    this.raycaster.far = dist - 0.08;
+    const hits = this.raycaster.intersectObject(this.collisionMesh, false);
+    return hits.length === 0;
+  }
+
+  /**
+   * Returns exact surface height beneath (x, z) from high Y downward (for spawning ground sigils/dummies cleanly).
+   */
+  public sampleGroundHeight(x: number, z: number, startY = 12): number {
+    this.raycaster.set(new THREE.Vector3(x, startY, z), new THREE.Vector3(0, -1, 0));
+    this.raycaster.near = 0;
+    this.raycaster.far = startY + 5;
+    const hits = this.raycaster.intersectObject(this.collisionMesh, false);
+    return hits.length > 0 ? hits[0].point.y : 0;
+  }
+}
+
+/**
+ * Paladins-Style Over-the-Shoulder (OTS) Camera Rig with Sphere-Swept Collision Arm,
+ * FOV Combat Punch, Micro-Screen-Shake & 360-Degree Hero Armor Inspect Orbit Mode!
+ */
+export class OTSCameraRig {
+  private currentDist = 3.55;
+  private currentFov = 60;
+  private shakeIntensity = 0;
+  private readonly raycaster = new THREE.Raycaster();
+  private readonly currentLookAt = new THREE.Vector3();
+  private readonly initialized = { done: false };
+  private debugOverride: { pos: THREE.Vector3; lookAt: THREE.Vector3 } | null = null;
+
+  constructor() {
+    (this.raycaster as THREE.Raycaster & { firstHitOnly?: boolean }).firstHitOnly = true;
+  }
+
+  public addShake(amount: number): void {
+    this.shakeIntensity = Math.min(0.45, this.shakeIntensity + amount);
+  }
+
+  public setDebugOverride(pos: [number, number, number] | null, lookAt?: [number, number, number]): void {
+    if (!pos || !lookAt) {
+      this.debugOverride = null;
+      return;
+    }
+    this.debugOverride = {
+      pos: new THREE.Vector3(pos[0], pos[1], pos[2]),
+      lookAt: new THREE.Vector3(lookAt[0], lookAt[1], lookAt[2]),
+    };
+  }
+
+  public update(
+    camera: THREE.PerspectiveCamera,
+    heroPos: THREE.Vector3,
+    yaw: number,
+    pitch: number,
+    collisionMesh: THREE.Mesh,
+    dt: number,
+    opts: {
+      inspectMode: boolean;
+      inspectYaw: number;
+      inspectPitch: number;
+      inspectZoom: number;
+      isDashing: boolean;
+      isShielding: boolean;
+      isUltimate: boolean;
+      heroHeight: number;
+    }
+  ): void {
+    if (this.debugOverride) {
+      camera.position.copy(this.debugOverride.pos);
+      camera.lookAt(this.debugOverride.lookAt);
+      camera.fov = 52;
+      camera.updateProjectionMatrix();
+      return;
+    }
+
+    // 360-Degree Close-Up Armor & Spell Showcase Orbit Mode
+    if (opts.inspectMode) {
+      const targetCenter = new THREE.Vector3(heroPos.x, heroPos.y + opts.heroHeight * 0.56, heroPos.z);
+      const orbitDist = opts.inspectZoom;
+      const cosP = Math.cos(opts.inspectPitch);
+      const camX = targetCenter.x + Math.sin(opts.inspectYaw) * cosP * orbitDist;
+      const camY = Math.max(heroPos.y + 0.35, targetCenter.y + Math.sin(opts.inspectPitch) * orbitDist);
+      const camZ = targetCenter.z + Math.cos(opts.inspectYaw) * cosP * orbitDist;
+
+      camera.position.lerp(new THREE.Vector3(camX, camY, camZ), 1 - Math.exp(-14 * dt));
+      this.currentLookAt.lerp(targetCenter, 1 - Math.exp(-16 * dt));
+      camera.lookAt(this.currentLookAt);
+      camera.fov = THREE.MathUtils.lerp(camera.fov, 46, 1 - Math.exp(-8 * dt));
+      camera.updateProjectionMatrix();
+      return;
+    }
+
+    // Standard Paladins Right-Over-the-Shoulder Camera Framing
+    // Hero faces local +Z -> world forward = (sin(yaw), 0, cos(yaw))
+    // Hero right (-X) -> world right = (-cos(yaw), 0, sin(yaw))
+    const sinY = Math.sin(yaw);
+    const cosY = Math.cos(yaw);
+    const cosP = Math.cos(pitch);
+    const sinP = Math.sin(pitch);
+
+    const lookDir = new THREE.Vector3(sinY * cosP, sinP, cosY * cosP).normalize();
+    const rightVec = new THREE.Vector3(-cosY, 0, sinY);
+
+    const shoulderOffset = opts.isShielding ? 0.85 : 0.72;
+    const pivotY = heroPos.y + opts.heroHeight * 0.82;
+    const pivot = new THREE.Vector3(heroPos.x, pivotY, heroPos.z).addScaledVector(
+      rightVec,
+      shoulderOffset
+    );
+
+    const targetArmDist = opts.isUltimate ? 4.4 : opts.isDashing ? 4.05 : opts.isShielding ? 3.85 : 3.45;
+    const desiredCamPos = pivot.clone().addScaledVector(lookDir, -targetArmDist);
+    desiredCamPos.y = Math.max(heroPos.y + 0.35, desiredCamPos.y + 0.16);
+
+    // Sphere-swept multi-probe collision check (0.18m radius) from hero center head to desired camera
+    const headOrigin = new THREE.Vector3(heroPos.x, pivotY, heroPos.z);
+    const armVec = desiredCamPos.clone().sub(headOrigin);
+    const fullDist = armVec.length();
+    const armDir = armVec.clone().divideScalar(Math.max(fullDist, 0.001));
+
+    const probeOffsets = [
+      new THREE.Vector3(0, 0, 0),
+      new THREE.Vector3(0, 0.18, 0),
+      new THREE.Vector3(0, -0.18, 0),
+      rightVec.clone().multiplyScalar(0.18),
+      rightVec.clone().multiplyScalar(-0.18),
+    ];
+
+    let safeDist = fullDist;
+    for (const off of probeOffsets) {
+      const origin = headOrigin.clone().add(off);
+      this.raycaster.set(origin, armDir);
+      this.raycaster.near = 0.05;
+      this.raycaster.far = fullDist + 0.15;
+      const hits = this.raycaster.intersectObject(collisionMesh, false);
+      if (hits.length > 0) {
+        safeDist = Math.min(safeDist, Math.max(0.65, hits[0].distance - 0.22));
+      }
+    }
+
+    // Fast pull-in on occlusion (0.45), smooth ease-out once clear (0.10)
+    const pullRate = safeDist < this.currentDist ? 0.45 : 0.12;
+    this.currentDist = THREE.MathUtils.lerp(this.currentDist, safeDist, pullRate);
+
+    const finalPos = headOrigin.clone().addScaledVector(armDir, this.currentDist);
+
+    // Combat micro-shake (decays smoothly)
+    if (this.shakeIntensity > 0.001) {
+      const sx = (Math.sin(performance.now() * 0.075) * 0.6 + Math.cos(performance.now() * 0.13) * 0.4) * this.shakeIntensity;
+      const sy = (Math.cos(performance.now() * 0.09) * 0.6 + Math.sin(performance.now() * 0.11) * 0.4) * this.shakeIntensity;
+      finalPos.addScaledVector(rightVec, sx * 0.35);
+      finalPos.y += sy * 0.35;
+      this.shakeIntensity = Math.max(0, this.shakeIntensity - dt * 1.9);
+    }
+
+    camera.position.copy(finalPos);
+    const aimLookPoint = pivot.clone().addScaledVector(lookDir, 38);
+    if (!this.initialized.done) {
+      this.currentLookAt.copy(aimLookPoint);
+      this.initialized.done = true;
+    } else {
+      this.currentLookAt.copy(aimLookPoint);
+    }
+    camera.lookAt(this.currentLookAt);
+
+    // Dynamic combat FOV boost on dashes & ultimates
+    const targetFov = opts.isUltimate ? 69 : opts.isDashing ? 67 : opts.isShielding ? 63 : 60;
+    this.currentFov = THREE.MathUtils.lerp(this.currentFov, targetFov, 1 - Math.exp(-10 * dt));
+    if (Math.abs(camera.fov - this.currentFov) > 0.05) {
+      camera.fov = this.currentFov;
+      camera.updateProjectionMatrix();
+    }
+  }
+
+  /**
+   * Computes the exact 3D world point under the center reticle so projectiles launched
+   * from the hero's weapon/hand socket converge accurately onto what the player aims at!
+   */
+  public computeAimConvergencePoint(
+    camera: THREE.PerspectiveCamera,
+    collisionMesh: THREE.Mesh,
+    maxRange = 75
+  ): THREE.Vector3 {
+    const dir = new THREE.Vector3();
+    camera.getWorldDirection(dir);
+    this.raycaster.set(camera.position, dir);
+    this.raycaster.near = 2.0; // Skip geometry behind the player
+    this.raycaster.far = maxRange;
+    const hits = this.raycaster.intersectObject(collisionMesh, false);
+    if (hits.length > 0) {
+      return hits[0].point.clone();
+    }
+    return camera.position.clone().addScaledVector(dir, maxRange);
+  }
+}
