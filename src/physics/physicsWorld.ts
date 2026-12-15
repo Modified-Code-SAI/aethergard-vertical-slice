@@ -10,6 +10,7 @@ export interface KinematicAgentBody {
   radius: number;
   halfHeight: number;
   footOffset: number; // distance from capsule center to feet bottom
+  massKg: number;
   position: THREE.Vector3; // feet position in world space
   prevPosition: THREE.Vector3;
   velocity: THREE.Vector3;
@@ -17,6 +18,16 @@ export interface KinematicAgentBody {
   coyoteTimer: number;
   wasGrounded: boolean;
   landImpact: number;
+  landingRecoverTimer: number;
+  lastFallSpeed: number;
+}
+
+export interface AgentStepOptions {
+  groundAccel?: number;
+  groundDecel?: number;
+  airAccel?: number;
+  externalForce?: THREE.Vector3;
+  ignoreLandingDrag?: boolean;
 }
 
 export class PhysicsWorld {
@@ -64,7 +75,8 @@ export class PhysicsWorld {
     id: string,
     startPos: THREE.Vector3,
     radius = 0.36,
-    totalHeight = 1.84
+    totalHeight = 1.84,
+    massKg = 80
   ): KinematicAgentBody {
     const halfHeight = Math.max(0.2, (totalHeight - radius * 2) * 0.5);
     const footOffset = halfHeight + radius;
@@ -100,6 +112,7 @@ export class PhysicsWorld {
       radius,
       halfHeight,
       footOffset,
+      massKg,
       position: startPos.clone(),
       prevPosition: startPos.clone(),
       velocity: new THREE.Vector3(),
@@ -107,6 +120,8 @@ export class PhysicsWorld {
       coyoteTimer: 0.11,
       wasGrounded: true,
       landImpact: 0,
+      landingRecoverTimer: 0,
+      lastFallSpeed: 0,
     };
     this.agents.set(id, agent);
     return agent;
@@ -126,6 +141,7 @@ export class PhysicsWorld {
     agent.position.copy(pos);
     agent.prevPosition.copy(pos);
     agent.velocity.set(0, 0, 0);
+    agent.landingRecoverTimer = 0;
     if (agent.body) {
       agent.body.setNextKinematicTranslation({
         x: pos.x,
@@ -147,9 +163,10 @@ export class PhysicsWorld {
 
   /**
    * Steps one kinematic agent cleanly at fixed 60 Hz (dt = 1/60) with:
-   * - Crisp ground acceleration/deceleration & 0.36 air control
-   * - 110ms coyote time + snappier 1.65x falling gravity
-   * - Swept Rapier capsule resolution (or deterministic AABB/BVH fallback under strict CSP)
+   * - Grounded inertia, hero mass/traction curves, counter-strafe foot-plant friction
+   * - Restricted air-control that preserves horizontal takeoff momentum
+   * - Landing compression recovery drag + measured touchdown speed for Foley/camera dip
+   * - 110ms coyote time + grounded gravity (-19.5 ascending / -27.5 descending)
    */
   public stepAgent(
     agent: KinematicAgentBody,
@@ -159,33 +176,88 @@ export class PhysicsWorld {
     jumpRequested: boolean,
     jumpSpeed: number,
     dt: number,
-    externalForce?: THREE.Vector3
-  ): { jumped: boolean; landed: boolean } {
+    opts?: AgentStepOptions
+  ): { jumped: boolean; landed: boolean; landSpeed: number } {
     let jumped = false;
     let landed = false;
+    let landSpeed = 0;
 
-    const targetVx = desiredDirX * maxSpeed;
-    const targetVz = desiredDirZ * maxSpeed;
-
-    const hasInput = Math.hypot(desiredDirX, desiredDirZ) > 0.01;
-    const accel = agent.grounded ? (hasInput ? 58 : 44) : 18;
-    const maxDelta = accel * dt;
-
-    const dvx = targetVx - agent.velocity.x;
-    const dvz = targetVz - agent.velocity.z;
-    const dvLen = Math.hypot(dvx, dvz);
-    if (dvLen > maxDelta && dvLen > 0.0001) {
-      agent.velocity.x += (dvx / dvLen) * maxDelta;
-      agent.velocity.z += (dvz / dvLen) * maxDelta;
-    } else {
-      agent.velocity.x = targetVx;
-      agent.velocity.z = targetVz;
+    if (agent.landingRecoverTimer > 0) {
+      agent.landingRecoverTimer = Math.max(0, agent.landingRecoverTimer - dt);
     }
 
-    if (externalForce) {
-      agent.velocity.x += externalForce.x * dt;
-      agent.velocity.y += externalForce.y * dt;
-      agent.velocity.z += externalForce.z * dt;
+    const landDragFactor =
+      agent.landingRecoverTimer > 0 && !opts?.ignoreLandingDrag
+        ? 1 - 0.24 * (agent.landingRecoverTimer / 0.16)
+        : 1.0;
+    const effectiveMaxSpeed = maxSpeed * landDragFactor;
+
+    const inputMag = Math.hypot(desiredDirX, desiredDirZ);
+    const hasInput = inputMag > 0.01;
+    const targetVx = desiredDirX * effectiveMaxSpeed;
+    const targetVz = desiredDirZ * effectiveMaxSpeed;
+
+    const groundAccel = opts?.groundAccel ?? 30;
+    const groundDecel = opts?.groundDecel ?? 34;
+    const airAccel = opts?.airAccel ?? 9.5;
+
+    if (agent.grounded) {
+      let accelRate = groundDecel;
+      if (hasInput) {
+        const curSpeed = Math.hypot(agent.velocity.x, agent.velocity.z);
+        if (curSpeed > 0.35) {
+          const alignment =
+            (agent.velocity.x * desiredDirX + agent.velocity.z * desiredDirZ) /
+            (curSpeed * inputMag);
+          // Crisp foot-plant counter-strafe traction when pivoting against momentum
+          accelRate = alignment < -0.25 ? groundDecel * 1.28 : groundAccel;
+        } else {
+          accelRate = groundAccel;
+        }
+      }
+      const maxDelta = accelRate * dt;
+      const dvx = targetVx - agent.velocity.x;
+      const dvz = targetVz - agent.velocity.z;
+      const dvLen = Math.hypot(dvx, dvz);
+      if (dvLen > maxDelta && dvLen > 0.0001) {
+        agent.velocity.x += (dvx / dvLen) * maxDelta;
+        agent.velocity.z += (dvz / dvLen) * maxDelta;
+      } else {
+        agent.velocity.x = targetVx;
+        agent.velocity.z = targetVz;
+      }
+    } else {
+      // Airborne: preserve horizontal takeoff momentum and apply gentle physical air-steering
+      if (hasInput) {
+        const prevSpeed = Math.hypot(agent.velocity.x, agent.velocity.z);
+        const airMaxSpeed = Math.max(prevSpeed, effectiveMaxSpeed);
+        const maxDelta = airAccel * dt;
+        const dvx = targetVx - agent.velocity.x;
+        const dvz = targetVz - agent.velocity.z;
+        const dvLen = Math.hypot(dvx, dvz);
+        if (dvLen > 0.0001) {
+          const step = Math.min(dvLen, maxDelta);
+          agent.velocity.x += (dvx / dvLen) * step;
+          agent.velocity.z += (dvz / dvLen) * step;
+        }
+        const nextSpeed = Math.hypot(agent.velocity.x, agent.velocity.z);
+        if (nextSpeed > airMaxSpeed && nextSpeed > 0.001) {
+          const clampScale = airMaxSpeed / nextSpeed;
+          agent.velocity.x *= clampScale;
+          agent.velocity.z *= clampScale;
+        }
+      } else {
+        // Subtle aerodynamic drag only (does not snap velocity to zero mid-air!)
+        const airDrag = Math.exp(-0.45 * dt);
+        agent.velocity.x *= airDrag;
+        agent.velocity.z *= airDrag;
+      }
+    }
+
+    if (opts?.externalForce) {
+      agent.velocity.x += opts.externalForce.x * dt;
+      agent.velocity.y += opts.externalForce.y * dt;
+      agent.velocity.z += opts.externalForce.z * dt;
     }
 
     // Coyote time grace window (110ms)
@@ -202,9 +274,10 @@ export class PhysicsWorld {
       jumped = true;
     }
 
-    // SI gravity with crisp falling feel (1.65x downward multiplier avoids floatiness)
-    const grav = agent.velocity.y < 0 ? -9.81 * 1.65 : -9.81 * 1.18;
-    agent.velocity.y = Math.max(-28, agent.velocity.y + grav * dt);
+    // Realistic grounded gravity: crisp upward arc (-19.5 m/s^2) and weighty descent (-27.5 m/s^2)
+    const grav = agent.velocity.y < 0 ? -27.5 : -19.5;
+    agent.velocity.y = Math.max(-30, agent.velocity.y + grav * dt);
+    const preImpactVy = agent.velocity.y;
 
     if (agent.controller && agent.collider && agent.body) {
       const desiredMove = {
@@ -226,12 +299,25 @@ export class PhysicsWorld {
       agent.body.setNextKinematicTranslation({ x: nextX, y: nextY, z: nextZ });
       agent.body.setTranslation({ x: nextX, y: nextY, z: nextZ }, true);
 
+      // Kill horizontal velocity component blocked by stone walls so inertia doesn't fight geometry
+      if (Math.abs(desiredMove.x) > 0.001 && Math.abs(corrected.x) < Math.abs(desiredMove.x) * 0.25) {
+        agent.velocity.x *= 0.25;
+      }
+      if (Math.abs(desiredMove.z) > 0.001 && Math.abs(corrected.z) < Math.abs(desiredMove.z) * 0.25) {
+        agent.velocity.z *= 0.25;
+      }
+
       agent.wasGrounded = agent.grounded;
       agent.grounded = agent.controller.computedGrounded() && agent.velocity.y <= 0.1;
 
       if (agent.grounded) {
-        if (!agent.wasGrounded && agent.velocity.y < -3.5) {
-          agent.landImpact = Math.min(1, Math.abs(agent.velocity.y) / 14);
+        if (!agent.wasGrounded && preImpactVy < -3.4) {
+          landSpeed = Math.abs(preImpactVy);
+          agent.lastFallSpeed = landSpeed;
+          agent.landImpact = Math.min(1, landSpeed / 13.5);
+          if (landSpeed > 5.2) {
+            agent.landingRecoverTimer = 0.16;
+          }
           landed = true;
         }
         agent.velocity.y = Math.max(agent.velocity.y, -0.5);
@@ -246,7 +332,7 @@ export class PhysicsWorld {
       } else {
         agent.position.set(nextX, footY, nextZ);
       }
-      return { jumped, landed };
+      return { jumped, landed, landSpeed };
     }
 
     // Deterministic 60 Hz Swept AABB + BVH Fallback (when iframe CSP blocks WASM)
@@ -272,10 +358,19 @@ export class PhysicsWorld {
         const dzT = nz - minZ;
         const dzB = maxZ - nz;
         const minPen = Math.min(dxL, dxR, dzT, dzB);
-        if (minPen === dxL) nx = minX;
-        else if (minPen === dxR) nx = maxX;
-        else if (minPen === dzT) nz = minZ;
-        else nz = maxZ;
+        if (minPen === dxL) {
+          nx = minX;
+          agent.velocity.x = Math.min(0, agent.velocity.x);
+        } else if (minPen === dxR) {
+          nx = maxX;
+          agent.velocity.x = Math.max(0, agent.velocity.x);
+        } else if (minPen === dzT) {
+          nz = minZ;
+          agent.velocity.z = Math.min(0, agent.velocity.z);
+        } else {
+          nz = maxZ;
+          agent.velocity.z = Math.max(0, agent.velocity.z);
+        }
       }
     }
 
@@ -283,8 +378,13 @@ export class PhysicsWorld {
     const floorY = this.sampleGroundHeight(nx, nz, agent.position.y + 0.45);
     agent.wasGrounded = agent.grounded;
     if (ny <= floorY + (agent.grounded ? 0.28 : 0.04) && agent.velocity.y <= 0.15) {
-      if (!agent.wasGrounded && agent.velocity.y < -3.5) {
-        agent.landImpact = Math.min(1, Math.abs(agent.velocity.y) / 14);
+      if (!agent.wasGrounded && preImpactVy < -3.4) {
+        landSpeed = Math.abs(preImpactVy);
+        agent.lastFallSpeed = landSpeed;
+        agent.landImpact = Math.min(1, landSpeed / 13.5);
+        if (landSpeed > 5.2) {
+          agent.landingRecoverTimer = 0.16;
+        }
         landed = true;
       }
       ny = floorY;
@@ -296,7 +396,110 @@ export class PhysicsWorld {
 
     agent.landImpact = Math.max(0, agent.landImpact - dt * 4.5);
     agent.position.set(nx, ny, nz);
-    return { jumped, landed };
+    return { jumped, landed, landSpeed };
+  }
+
+  /**
+   * 60 Hz Mass-Weighted Solid Capsule-vs-Capsule & Capsule-vs-Dummy Collision Resolution.
+   * Eliminates ghost pass-through so heavy armored Templars physically body-block doorways
+   * and exchange realistic momentum on collisions!
+   */
+  public resolveAgentCollisions(
+    livingAgents: { body: KinematicAgentBody; alive: boolean }[],
+    staticCylinders: { pos: THREE.Vector3; radius: number; height: number }[]
+  ): void {
+    const syncBody = (a: KinematicAgentBody): void => {
+      a.position.x = THREE.MathUtils.clamp(a.position.x, -26.0, 26.0);
+      a.position.z = THREE.MathUtils.clamp(a.position.z, -21.0, 21.0);
+      if (a.body) {
+        const tx = a.position.x;
+        const ty = a.position.y + a.footOffset;
+        const tz = a.position.z;
+        a.body.setNextKinematicTranslation({ x: tx, y: ty, z: tz });
+        a.body.setTranslation({ x: tx, y: ty, z: tz }, true);
+      }
+    };
+
+    // 1. Living champion vs living champion mass-weighted solid separation
+    for (let i = 0; i < livingAgents.length; i++) {
+      const entA = livingAgents[i];
+      if (!entA.alive) continue;
+      const a = entA.body;
+      const aHeight = a.footOffset * 2;
+
+      for (let j = i + 1; j < livingAgents.length; j++) {
+        const entB = livingAgents[j];
+        if (!entB.alive) continue;
+        const b = entB.body;
+        const bHeight = b.footOffset * 2;
+
+        // Vertical overlap check (allows leaping cleanly over another hero's head!)
+        if (a.position.y >= b.position.y + bHeight - 0.12 || b.position.y >= a.position.y + aHeight - 0.12) {
+          continue;
+        }
+
+        const dx = b.position.x - a.position.x;
+        const dz = b.position.z - a.position.z;
+        const distSq = dx * dx + dz * dz;
+        const minDist = a.radius + b.radius + 0.08;
+
+        if (distSq < minDist * minDist) {
+          const dist = Math.sqrt(distSq);
+          const nx = dist > 0.0005 ? dx / dist : i % 2 === 0 ? 1 : -1;
+          const nz = dist > 0.0005 ? dz / dist : 0;
+          const overlap = minDist - dist;
+
+          const invA = 1 / Math.max(25, a.massKg);
+          const invB = 1 / Math.max(25, b.massKg);
+          const invSum = invA + invB;
+          const shareA = invA / invSum;
+          const shareB = invB / invSum;
+
+          a.position.x -= nx * overlap * shareA;
+          a.position.z -= nz * overlap * shareA;
+          b.position.x += nx * overlap * shareB;
+          b.position.z += nz * overlap * shareB;
+
+          // Resolve inelastic closing velocity along collision normal (real momentum transfer!)
+          const relVn = (b.velocity.x - a.velocity.x) * nx + (b.velocity.z - a.velocity.z) * nz;
+          if (relVn < 0) {
+            const impulse = -(1.08 * relVn) / invSum;
+            a.velocity.x -= nx * impulse * invA;
+            a.velocity.z -= nz * impulse * invA;
+            b.velocity.x += nx * impulse * invB;
+            b.velocity.z += nz * impulse * invB;
+          }
+
+          syncBody(a);
+          syncBody(b);
+        }
+      }
+
+      // 2. Living champion vs immovable iron training dummies
+      for (const cyl of staticCylinders) {
+        if (a.position.y >= cyl.pos.y + cyl.height || cyl.pos.y >= a.position.y + aHeight) {
+          continue;
+        }
+        const dx = a.position.x - cyl.pos.x;
+        const dz = a.position.z - cyl.pos.z;
+        const distSq = dx * dx + dz * dz;
+        const minDist = a.radius + cyl.radius;
+        if (distSq < minDist * minDist) {
+          const dist = Math.sqrt(distSq);
+          const nx = dist > 0.0005 ? dx / dist : 1;
+          const nz = dist > 0.0005 ? dz / dist : 0;
+          const overlap = minDist - dist;
+          a.position.x += nx * overlap;
+          a.position.z += nz * overlap;
+          const vn = a.velocity.x * nx + a.velocity.z * nz;
+          if (vn < 0) {
+            a.velocity.x -= nx * vn;
+            a.velocity.z -= nz * vn;
+          }
+          syncBody(a);
+        }
+      }
+    }
   }
 
   public stepWorld(): void {
@@ -332,7 +535,7 @@ export class PhysicsWorld {
   }
 
   /**
-   * Quick line-of-sight raycast (used for audio wall occlusion & AI target visibility).
+   * Quick line-of-sight raycast (used for audio wall occlusion, blast cover, melee LOS & AI visibility).
    */
   public hasLineOfSight(from: THREE.Vector3, to: THREE.Vector3): boolean {
     const dir = to.clone().sub(from);
@@ -360,12 +563,19 @@ export class PhysicsWorld {
 
 /**
  * Paladins-Style Over-the-Shoulder (OTS) Camera Rig with Sphere-Swept Collision Arm,
- * FOV Combat Punch, Micro-Screen-Shake & 360-Degree Hero Armor Inspect Orbit Mode!
+ * Grounded Stride Bob, Spring-Damped Landing Dip, Subtle Strafe Roll Banking,
+ * Casting Recoil Kick, FOV Combat Punch, Micro-Screen-Shake & 360-Degree Hero Inspect Mode!
  */
 export class OTSCameraRig {
   private currentDist = 3.55;
   private currentFov = 60;
   private shakeIntensity = 0;
+  private landDip = 0;
+  private landDipVel = 0;
+  private recoilPitch = 0;
+  private currentRoll = 0;
+  private stridePhase = 0;
+
   private readonly raycaster = new THREE.Raycaster();
   private readonly currentLookAt = new THREE.Vector3();
   private readonly initialized = { done: false };
@@ -377,6 +587,21 @@ export class OTSCameraRig {
 
   public addShake(amount: number): void {
     this.shakeIntensity = Math.min(0.45, this.shakeIntensity + amount);
+  }
+
+  /**
+   * Triggers a spring-damped vertical camera dip when landing from a jump or elevated balcony drop.
+   */
+  public triggerLandingDip(intensity: number): void {
+    const clamped = THREE.MathUtils.clamp(intensity, 0.1, 1.0);
+    this.landDipVel -= 2.4 * clamped;
+  }
+
+  /**
+   * Applies a tactile upward pitch recoil impulse on heavy casts (Pyroclasm / Supernova / Cleave).
+   */
+  public addRecoil(pitchKickRad: number): void {
+    this.recoilPitch = Math.min(0.085, this.recoilPitch + pitchKickRad);
   }
 
   public setDebugOverride(pos: [number, number, number] | null, lookAt?: [number, number, number]): void {
@@ -406,9 +631,16 @@ export class OTSCameraRig {
       isShielding: boolean;
       isUltimate: boolean;
       heroHeight: number;
+      horizSpeed?: number;
+      maxSpeed?: number;
+      localStrafeVel?: number;
+      grounded?: boolean;
     }
   ): void {
+    const safeDt = Math.min(dt, 0.05);
+
     if (this.debugOverride) {
+      camera.up.set(0, 1, 0);
       camera.position.copy(this.debugOverride.pos);
       camera.lookAt(this.debugOverride.lookAt);
       camera.fov = 52;
@@ -418,6 +650,7 @@ export class OTSCameraRig {
 
     // 360-Degree Close-Up Armor & Spell Showcase Orbit Mode
     if (opts.inspectMode) {
+      camera.up.set(0, 1, 0);
       const targetCenter = new THREE.Vector3(heroPos.x, heroPos.y + opts.heroHeight * 0.56, heroPos.z);
       const orbitDist = opts.inspectZoom;
       const cosP = Math.cos(opts.inspectPitch);
@@ -425,27 +658,51 @@ export class OTSCameraRig {
       const camY = Math.max(heroPos.y + 0.35, targetCenter.y + Math.sin(opts.inspectPitch) * orbitDist);
       const camZ = targetCenter.z + Math.cos(opts.inspectYaw) * cosP * orbitDist;
 
-      camera.position.lerp(new THREE.Vector3(camX, camY, camZ), 1 - Math.exp(-14 * dt));
-      this.currentLookAt.lerp(targetCenter, 1 - Math.exp(-16 * dt));
+      camera.position.lerp(new THREE.Vector3(camX, camY, camZ), 1 - Math.exp(-14 * safeDt));
+      this.currentLookAt.lerp(targetCenter, 1 - Math.exp(-16 * safeDt));
       camera.lookAt(this.currentLookAt);
-      camera.fov = THREE.MathUtils.lerp(camera.fov, 46, 1 - Math.exp(-8 * dt));
+      camera.fov = THREE.MathUtils.lerp(camera.fov, 46, 1 - Math.exp(-8 * safeDt));
       camera.updateProjectionMatrix();
       return;
     }
 
+    // Step critically damped landing camera dip spring (omega = 16, zeta = 0.72)
+    const dipAcc = -256 * this.landDip - 23.0 * this.landDipVel;
+    this.landDipVel += dipAcc * safeDt;
+    this.landDip = THREE.MathUtils.clamp(this.landDip + this.landDipVel * safeDt, -0.24, 0.08);
+
+    // Decay casting recoil smoothly
+    this.recoilPitch *= Math.exp(-12.5 * safeDt);
+
+    // Subtle stride-synced vertical weight bob when running on stone flagstones
+    const hSpeed = opts.horizSpeed ?? 0;
+    const maxSpd = Math.max(1, opts.maxSpeed ?? 7.2);
+    const speedNorm = Math.min(1.25, hSpeed / maxSpd);
+    if ((opts.grounded ?? true) && hSpeed > 0.6 && !opts.isDashing) {
+      this.stridePhase += safeDt * (6.2 + speedNorm * 3.8);
+    }
+    const strideBobY =
+      (opts.grounded ?? true) && !opts.isDashing
+        ? Math.sin(this.stridePhase * 2.0) * 0.026 * Math.min(1, speedNorm)
+        : 0;
+
+    // Subtle grounded strafe/charge roll banking (~1.2 degrees max)
+    const strafeNorm = THREE.MathUtils.clamp((opts.localStrafeVel ?? 0) / maxSpd, -1, 1);
+    const targetRoll = -strafeNorm * 0.021 * (opts.isDashing ? 1.45 : 1.0);
+    this.currentRoll = THREE.MathUtils.lerp(this.currentRoll, targetRoll, 1 - Math.exp(-10 * safeDt));
+
     // Standard Paladins Right-Over-the-Shoulder Camera Framing
-    // Hero faces local +Z -> world forward = (sin(yaw), 0, cos(yaw))
-    // Hero right (-X) -> world right = (-cos(yaw), 0, sin(yaw))
+    const effectivePitch = THREE.MathUtils.clamp(pitch + this.recoilPitch, -1.05, 0.98);
     const sinY = Math.sin(yaw);
     const cosY = Math.cos(yaw);
-    const cosP = Math.cos(pitch);
-    const sinP = Math.sin(pitch);
+    const cosP = Math.cos(effectivePitch);
+    const sinP = Math.sin(effectivePitch);
 
     const lookDir = new THREE.Vector3(sinY * cosP, sinP, cosY * cosP).normalize();
     const rightVec = new THREE.Vector3(-cosY, 0, sinY);
 
     const shoulderOffset = opts.isShielding ? 0.85 : 0.72;
-    const pivotY = heroPos.y + opts.heroHeight * 0.82;
+    const pivotY = heroPos.y + opts.heroHeight * 0.82 + this.landDip + strideBobY;
     const pivot = new THREE.Vector3(heroPos.x, pivotY, heroPos.z).addScaledVector(
       rightVec,
       shoulderOffset
@@ -481,7 +738,7 @@ export class OTSCameraRig {
       }
     }
 
-    // Fast pull-in on occlusion (0.45), smooth ease-out once clear (0.10)
+    // Fast pull-in on occlusion (0.45), smooth ease-out once clear (0.12)
     const pullRate = safeDist < this.currentDist ? 0.45 : 0.12;
     this.currentDist = THREE.MathUtils.lerp(this.currentDist, safeDist, pullRate);
 
@@ -489,12 +746,22 @@ export class OTSCameraRig {
 
     // Combat micro-shake (decays smoothly)
     if (this.shakeIntensity > 0.001) {
-      const sx = (Math.sin(performance.now() * 0.075) * 0.6 + Math.cos(performance.now() * 0.13) * 0.4) * this.shakeIntensity;
-      const sy = (Math.cos(performance.now() * 0.09) * 0.6 + Math.sin(performance.now() * 0.11) * 0.4) * this.shakeIntensity;
+      const sx =
+        (Math.sin(performance.now() * 0.075) * 0.6 + Math.cos(performance.now() * 0.13) * 0.4) *
+        this.shakeIntensity;
+      const sy =
+        (Math.cos(performance.now() * 0.09) * 0.6 + Math.sin(performance.now() * 0.11) * 0.4) *
+        this.shakeIntensity;
       finalPos.addScaledVector(rightVec, sx * 0.35);
       finalPos.y += sy * 0.35;
-      this.shakeIntensity = Math.max(0, this.shakeIntensity - dt * 1.9);
+      this.shakeIntensity = Math.max(0, this.shakeIntensity - safeDt * 1.9);
     }
+
+    // Apply subtle strafe roll by banking camera up-vector around forward axis
+    camera.up
+      .set(0, 1, 0)
+      .addScaledVector(rightVec, Math.sin(this.currentRoll))
+      .normalize();
 
     camera.position.copy(finalPos);
     const aimLookPoint = pivot.clone().addScaledVector(lookDir, 38);
@@ -508,7 +775,7 @@ export class OTSCameraRig {
 
     // Dynamic combat FOV boost on dashes & ultimates
     const targetFov = opts.isUltimate ? 69 : opts.isDashing ? 67 : opts.isShielding ? 63 : 60;
-    this.currentFov = THREE.MathUtils.lerp(this.currentFov, targetFov, 1 - Math.exp(-10 * dt));
+    this.currentFov = THREE.MathUtils.lerp(this.currentFov, targetFov, 1 - Math.exp(-10 * safeDt));
     if (Math.abs(camera.fov - this.currentFov) > 0.05) {
       camera.fov = this.currentFov;
       camera.updateProjectionMatrix();

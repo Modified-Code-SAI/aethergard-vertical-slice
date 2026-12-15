@@ -4,6 +4,39 @@ import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
+import { SMAAPass } from 'three/examples/jsm/postprocessing/SMAAPass.js';
+
+/**
+ * Pre-Bloom Linear HDR NaN/Inf Sanitizer Pass:
+ * Strips any hardware-GPU NaN, Inf, or negative radiance values and caps FP16 HDR radiance
+ * strictly BEFORE UnrealBloomPass downsamples, making bloom black-square explosions mathematically impossible!
+ */
+const HDRSanitizeShader = {
+  uniforms: {
+    tDiffuse: { value: null },
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tDiffuse;
+    varying vec2 vUv;
+    void main() {
+      vec4 col = texture2D(tDiffuse, vUv);
+      // IEEE-754 portable NaN/Inf detection across WebGL2 / HLSL / Metal
+      vec3 c = col.rgb;
+      float r = (c.r >= 0.0 && c.r <= 64.0) ? min(c.r, 14.0) : 0.0;
+      float g = (c.g >= 0.0 && c.g <= 64.0) ? min(c.g, 14.0) : 0.0;
+      float b = (c.b >= 0.0 && c.b <= 64.0) ? min(c.b, 14.0) : 0.0;
+      float a = (col.a >= 0.0 && col.a <= 1.0) ? col.a : 1.0;
+      gl_FragColor = vec4(r, g, b, a);
+    }
+  `,
+};
 
 /**
  * Custom Filmic Color Grading, Vignette & Crisp Chromatic Subtlety Pass
@@ -34,7 +67,11 @@ const GradeVignetteShader = {
 
     void main() {
       vec4 col = texture2D(tDiffuse, vUv);
-      vec3 c = col.rgb;
+      vec3 c = vec3(
+        (col.r >= 0.0 && col.r <= 64.0) ? col.r : 0.0,
+        (col.g >= 0.0 && col.g <= 64.0) ? col.g : 0.0,
+        (col.b >= 0.0 && col.b <= 64.0) ? col.b : 0.0
+      );
 
       // Subtle golden-hour color balance and micro-contrast in HDR linear space
       c.r *= uWarmth;
@@ -51,7 +88,7 @@ const GradeVignetteShader = {
       float edge = smoothstep(0.24, 0.72, distSq);
       c += vec3(0.85, 0.07, 0.05) * edge * uDamageFlash * 0.65;
 
-      gl_FragColor = vec4(c, col.a);
+      gl_FragColor = vec4(clamp(c, vec3(0.0), vec3(16.0)), 1.0);
     }
   `,
 };
@@ -69,7 +106,7 @@ const GoldenCitadelSkyShader = {
     varying vec3 vWorldDir;
     void main() {
       vec4 wp = modelMatrix * vec4(position, 1.0);
-      vWorldDir = normalize(position);
+      vWorldDir = position / max(length(position), 1e-5);
       gl_Position = projectionMatrix * viewMatrix * wp;
     }
   `,
@@ -105,7 +142,8 @@ const GoldenCitadelSkyShader = {
     }
 
     void main() {
-      vec3 dir = normalize(vWorldDir);
+      vec3 dir = vWorldDir / max(length(vWorldDir), 1e-5);
+      vec3 sDir = uSunDir / max(length(uSunDir), 1e-5);
       float y = clamp(dir.y, -0.2, 1.0);
 
       // Rich high-fantasy golden-hour azure zenith to warm alabaster-gold horizon
@@ -120,10 +158,11 @@ const GoldenCitadelSkyShader = {
         sky = mix(horizonCol * 0.78, groundBounce, smoothstep(0.0, -0.22, y));
       }
 
-      // Mie forward scattering golden sun halo + crisp solar disk
-      float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
-      vec3 sunGlow = vec3(1.0, 0.78, 0.42) * pow(sunDot, 7.0) * 0.75;
-      vec3 sunCorona = vec3(1.0, 0.92, 0.70) * pow(sunDot, 96.0) * 1.45;
+      // Mie forward scattering golden sun halo + crisp solar disk (strictly NaN-safe!)
+      float sunDot = clamp(dot(dir, sDir), 0.0, 1.0);
+      float safeSun = max(sunDot, 1e-4);
+      vec3 sunGlow = vec3(1.0, 0.78, 0.42) * pow(safeSun, 7.0) * 0.75;
+      vec3 sunCorona = vec3(1.0, 0.92, 0.70) * pow(safeSun, 96.0) * 1.45;
       vec3 sunDisk = vec3(2.4, 2.1, 1.55) * smoothstep(0.9985, 0.9996, sunDot);
       sky += sunGlow + sunCorona + sunDisk;
 
@@ -133,13 +172,13 @@ const GoldenCitadelSkyShader = {
         float c1 = fbm(cloudUv);
         float c2 = fbm(cloudUv * 2.1 - vec2(uTime * 0.01, 0.0));
         float cloudMask = smoothstep(0.46, 0.78, c1 * 0.72 + c2 * 0.35) * smoothstep(0.03, 0.24, y);
-        vec3 cloudLit = mix(vec3(0.86, 0.88, 0.96), vec3(1.18, 0.92, 0.65), pow(sunDot, 2.0) * 0.85 + 0.15);
+        vec3 cloudLit = mix(vec3(0.86, 0.88, 0.96), vec3(1.18, 0.92, 0.65), (sunDot * sunDot) * 0.85 + 0.15);
         vec3 cloudShadow = vec3(0.32, 0.40, 0.56);
         vec3 cloudCol = mix(cloudShadow, cloudLit, smoothstep(0.45, 0.72, c2 + sunDot * 0.28));
         sky = mix(sky, cloudCol, cloudMask * 0.72);
       }
 
-      gl_FragColor = vec4(sky, 1.0);
+      gl_FragColor = vec4(clamp(sky, vec3(0.0), vec3(10.0)), 1.0);
     }
   `,
 };
@@ -165,7 +204,7 @@ export interface RendererContext {
 export function createAAARenderer(canvas: HTMLCanvasElement): RendererContext {
   const renderer = new THREE.WebGLRenderer({
     canvas,
-    antialias: true,
+    antialias: false, // Handled cleanly post-tonemap via SMAAPass without HalfFloat MSAA blit glitches!
     powerPreference: 'high-performance',
     stencil: false,
   });
@@ -254,7 +293,6 @@ export function createAAARenderer(canvas: HTMLCanvasElement): RendererContext {
   (coolRimCard.material as THREE.Material).dispose();
 
   // Three-Point Cinematic Golden-Hour Citadel Lighting (Dramatic Sunlit Pools + Deep Cool Shadows!)
-  // 1. Key Light (Golden-hour Sun with crisp 2048x2048 PCFSoft shadow map)
   const keyLight = new THREE.DirectionalLight(0xffe3b8, 2.75);
   keyLight.position.copy(sunDirection).multiplyScalar(54);
   keyLight.castShadow = true;
@@ -272,36 +310,35 @@ export function createAAARenderer(canvas: HTMLCanvasElement): RendererContext {
   scene.add(keyLight);
   scene.add(keyLight.target);
 
-  // 2. Cool Sky + Warm Sandstone Bounce Fill (calibrated for rich shadow depth inside Gothic arches!)
   const hemiLight = new THREE.HemisphereLight(0x78b2f2, 0x5c4632, 0.48);
   scene.add(hemiLight);
 
-  // 3. Cool Azure Rim / Separation Light (sculpts metallic armor silhouettes cleanly against stone!)
   const rimLight = new THREE.DirectionalLight(0x74bcff, 0.96);
   rimLight.position.set(-sunDirection.x * 40, 16, -sunDirection.z * 40);
   scene.add(rimLight);
 
-  // Linear HDR HalfFloat Post-Processing Composer
-  const renderTarget = new THREE.WebGLRenderTarget(
-    Math.max(1, Math.floor(window.innerWidth * dpr)),
-    Math.max(1, Math.floor(window.innerHeight * dpr)),
-    {
-      type: THREE.HalfFloatType,
-      samples: 4,
-    }
-  );
+  // Driver-Safe Linear HDR HalfFloat Post-Processing Composer (samples: 0 prevents ANGLE MSAA+Bloom black tiles!)
+  const rtW = Math.max(1, Math.floor(window.innerWidth * dpr));
+  const rtH = Math.max(1, Math.floor(window.innerHeight * dpr));
+  const renderTarget = new THREE.WebGLRenderTarget(rtW, rtH, {
+    type: THREE.HalfFloatType,
+    samples: 0,
+  });
 
   const composer = new EffectComposer(renderer, renderTarget);
   const renderPass = new RenderPass(scene, camera);
   composer.addPass(renderPass);
 
+  // Strip any possible NaN/Inf/FP16 overflow strictly before UnrealBloomPass!
+  const sanitizePass = new ShaderPass(HDRSanitizeShader);
+  composer.addPass(sanitizePass);
+
   // Selective HDR Bloom: threshold = 1.42 guarantees sunlit ivory stone & specular armor stay razor sharp
-  // while glowing arcane runes, crystals, fireballs & energy shields radiate rich selective bloom!
   const bloomPass = new UnrealBloomPass(
     new THREE.Vector2(window.innerWidth, window.innerHeight),
-    0.36, // controlled, cinematic bloom strength
-    0.34, // tight radiant halo
-    1.42  // strict HDR selective threshold (only emissives > 1.42 bloom!)
+    0.36,
+    0.34,
+    1.42
   );
   composer.addPass(bloomPass);
 
@@ -311,6 +348,10 @@ export function createAAARenderer(canvas: HTMLCanvasElement): RendererContext {
   // OutputPass applies ACESFilmicToneMapping + SRGBColorSpace cleanly at the end of HDR chain
   const outputPass = new OutputPass();
   composer.addPass(outputPass);
+
+  // Crisp Post-Tonemap SMAA Antialiasing (driver-safe across D3D11, Metal, Vulkan & WebGL2!)
+  const smaaPass = new SMAAPass(rtW, rtH);
+  composer.addPass(smaaPass);
 
   const resize = () => {
     const w = window.innerWidth;
@@ -323,6 +364,7 @@ export function createAAARenderer(canvas: HTMLCanvasElement): RendererContext {
     composer.setPixelRatio(nextDpr);
     composer.setSize(w, h);
     bloomPass.resolution.set(w, h);
+    smaaPass.setSize(Math.floor(w * nextDpr), Math.floor(h * nextDpr));
   };
 
   const updateSky = (timeSec: number, focusPos: THREE.Vector3) => {

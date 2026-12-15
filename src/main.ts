@@ -49,9 +49,10 @@ async function bootAethergard(): Promise<void> {
     preloadHeroModels(gfx.renderer),
   ]);
 
-  // 4. Initialize GPU Soft Particles, Volumetric VFX Manager & 3D HRTF Audio Engine
+  // 4. Initialize GPU Soft Particles, Volumetric VFX Manager & Studio 3D HRTF Audio Engine
   const vfx = new VFXManager(gfx.scene, arena.brazierPositions);
   const audio = new SpatialSoundEngine();
+  void audio.preloadAudio();
   const otsCam = new OTSCameraRig();
 
   // Combat feedback state
@@ -64,6 +65,7 @@ async function bootAethergard(): Promise<void> {
 
   const combat = new CombatSystem(gfx.scene, physics, materials, vfx, audio, {
     onPlayerShake: (amt) => otsCam.addShake(amt),
+    onPlayerRecoil: (pitchKickRad) => otsCam.addRecoil(pitchKickRad),
     onPlayerHitConfirm: (kind) => {
       hitConfirmType = kind;
       hitConfirmAge = 0;
@@ -315,12 +317,22 @@ async function bootAethergard(): Promise<void> {
         }
       }
 
+      // Realistic directional movement scaling: 100% forward, ~86% strafe, ~72% backpedal
+      let dirSpeedScale = 1.0;
+      if (input.state.forward < 0) {
+        dirSpeedScale = player.config.backpedalScale;
+      } else if (input.state.right !== 0 && input.state.forward === 0) {
+        dirSpeedScale = player.config.strafeScale;
+      } else if (input.state.right !== 0 && input.state.forward > 0) {
+        dirSpeedScale = 0.5 * (1.0 + player.config.strafeScale);
+      }
+
       const sprintMult =
         input.state.sprint && input.state.forward > 0 && !player.shieldActive && !player.activeAbility
           ? player.config.sprintMultiplier
           : 1.0;
       const speedCap =
-        player.config.moveSpeed * sprintMult * (player.shieldActive ? 0.65 : 1.0);
+        player.config.moveSpeed * dirSpeedScale * sprintMult * (player.shieldActive ? 0.65 : 1.0);
 
       const moveRes = physics.stepAgent(
         player.body,
@@ -329,14 +341,42 @@ async function bootAethergard(): Promise<void> {
         player.dashTimer > 0 ? 23.5 : speedCap,
         input.state.jumpQueued && !inspectMode,
         player.config.jumpSpeed,
-        dt
+        dt,
+        {
+          groundAccel: player.config.groundAccel,
+          groundDecel: player.config.groundDecel,
+          airAccel: player.config.airAccel,
+          ignoreLandingDrag: player.dashTimer > 0,
+        }
       );
       if (moveRes.jumped) {
         input.consumeJump();
-        audio.play3D('footstep_stone', player.body.position, { gain: 0.42, pitchBias: 1.25 });
+        audio.play3D('jump_effort', player.body.position, {
+          gain: 0.48,
+          pitchBias: player.heroId === 'templar' ? 0.88 : 1.12,
+        });
       }
       if (moveRes.landed) {
-        audio.play3D('footstep_stone', player.body.position, { gain: 0.52, pitchBias: 0.78 });
+        const landIntensity = THREE.MathUtils.clamp(moveRes.landSpeed / 12.5, 0.2, 1.0);
+        audio.play3D(player.heroId === 'templar' ? 'land_plate' : 'land_boot', player.body.position, {
+          gain: 0.4 + landIntensity * 0.44,
+        });
+        otsCam.triggerLandingDip(landIntensity * (player.heroId === 'templar' ? 1.12 : 0.84));
+        if (moveRes.landSpeed > 5.0) {
+          vfx.particles.spawnBurst(player.body.position.clone().add(new THREE.Vector3(0, 0.12, 0)), 14, {
+            speedMin: 1.0,
+            speedMax: 3.4,
+            sizeMin: 0.14,
+            sizeMax: 0.34,
+            lifeMin: 0.25,
+            lifeMax: 0.55,
+            spreadRadius: 0.35,
+            upBias: 0.35,
+            gravity: -2.2,
+            colorStart: [0.85, 0.78, 0.68],
+            colorEnd: [0.45, 0.42, 0.38],
+          });
+        }
       }
 
       // Compute exact 3D crosshair aim convergence point
@@ -365,7 +405,13 @@ async function bootAethergard(): Promise<void> {
     // 2. Step AI Bot Champions
     aiDirector.stepBots(combat, physics, dt, simTime, matchMode === 'sandbox', aimPointsMap);
 
-    // 3. Step Rapier3D World & Combat Resolution
+    // 3. Mass-Weighted Solid Champion-vs-Champion & Champion-vs-Dummy Capsule Separation
+    physics.resolveAgentCollisions(
+      combat.champions,
+      combat.dummies.map((d) => ({ pos: d.pos, radius: 0.48, height: 1.92 }))
+    );
+
+    // 4. Step Rapier3D World & Combat Resolution
     physics.stepWorld();
     combat.stepFixed(dt, simTime, aimPointsMap, gfx.camera.position, matchMode === 'sandbox');
   }
@@ -475,12 +521,18 @@ async function bootAethergard(): Promise<void> {
       updateCharacterVisuals(champ, alpha, rawDt);
     }
 
-    // Update OTS / Inspect / Debug Camera
+    // Update OTS / Inspect / Debug Camera with grounded stride bob & subtle strafe banking
     const playerRenderPos = new THREE.Vector3().lerpVectors(
       player.body.prevPosition,
       player.body.position,
       alpha
     );
+    const pSinY = Math.sin(player.yaw);
+    const pCosY = Math.cos(player.yaw);
+    const playerHorizSpeed = Math.hypot(player.body.velocity.x, player.body.velocity.z);
+    // Character-local right speed (+right = (-cosY, 0, sinY))
+    const playerRightVel = -player.body.velocity.x * pCosY + player.body.velocity.z * pSinY;
+
     otsCam.update(
       gfx.camera,
       playerRenderPos,
@@ -497,6 +549,10 @@ async function bootAethergard(): Promise<void> {
         isShielding: player.shieldActive,
         isUltimate: player.activeAbility === 'e',
         heroHeight: player.config.height,
+        horizSpeed: playerHorizSpeed,
+        maxSpeed: player.config.moveSpeed,
+        localStrafeVel: playerRightVel,
+        grounded: player.body.grounded,
       }
     );
 

@@ -101,7 +101,7 @@ async function captureSuite({ url, outDir }) {
       }, setupFn.toString());
 
       const outFile = path.join(resolvedOut, `${shotName}.png`);
-      await page.screenshot({ path: outFile, type: 'png' });
+      await page.screenshot({ path: outFile, type: 'png', timeout: 60000 });
       captures.push({ angle: shotName, file: outFile, ...stats });
       console.log(
         `[AAA Visual Critic] Captured ${outFile} | meanLuma=${stats.meanLuma} | stdLuma=${stats.stdLuma} | sanityPass=${stats.sanityPass}`

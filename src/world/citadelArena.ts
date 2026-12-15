@@ -389,8 +389,10 @@ function createSunbeamMaterial(): THREE.ShaderMaterial {
       void main() {
         vUv = uv;
         vec4 wp = modelMatrix * vec4(position, 1.0);
-        vNormal = normalize(mat3(modelMatrix) * normal);
-        vViewDir = normalize(cameraPosition - wp.xyz);
+        vec3 wn = mat3(modelMatrix) * normal;
+        vNormal = wn / max(length(wn), 1e-5);
+        vec3 vd = cameraPosition - wp.xyz;
+        vViewDir = vd / max(length(vd), 1e-5);
         gl_Position = projectionMatrix * viewMatrix * wp;
       }
     `,
@@ -401,12 +403,14 @@ function createSunbeamMaterial(): THREE.ShaderMaterial {
       varying vec3 vNormal;
       varying vec3 vViewDir;
       void main() {
-        float edgeX = sin(vUv.x * 3.14159265);
+        float edgeX = sin(clamp(vUv.x, 0.0, 1.0) * 3.14159265);
         float edgeY = smoothstep(0.0, 0.25, vUv.y) * smoothstep(1.0, 0.15, vUv.y);
         float streak = 0.72 + 0.28 * sin(vUv.x * 18.0 + uTime * 0.35) * cos(vUv.y * 6.0 - uTime * 0.2);
-        float viewSoft = pow(abs(dot(normalize(vNormal), normalize(vViewDir))), 0.65);
-        float alpha = edgeX * edgeX * edgeY * streak * viewSoft * 0.075;
-        gl_FragColor = vec4(uColor * 1.25, alpha);
+        vec3 n = vNormal / max(length(vNormal), 1e-5);
+        vec3 v = vViewDir / max(length(vViewDir), 1e-5);
+        float viewSoft = pow(max(abs(dot(n, v)), 1e-4), 0.65);
+        float alpha = clamp(edgeX * edgeX * edgeY * streak * viewSoft * 0.075, 0.0, 1.0);
+        gl_FragColor = vec4(clamp(uColor * 1.25, vec3(0.0), vec3(6.0)), alpha);
       }
     `,
   });
@@ -432,8 +436,10 @@ function createSanctumMistMaterial(): THREE.ShaderMaterial {
       void main() {
         vUv = uv;
         vec4 wp = modelMatrix * vec4(position, 1.0);
-        vNormal = normalize(mat3(modelMatrix) * normal);
-        vViewDir = normalize(cameraPosition - wp.xyz);
+        vec3 wn = mat3(modelMatrix) * normal;
+        vNormal = wn / max(length(wn), 1e-5);
+        vec3 vd = cameraPosition - wp.xyz;
+        vViewDir = vd / max(length(vd), 1e-5);
         gl_Position = projectionMatrix * viewMatrix * wp;
       }
     `,
@@ -463,10 +469,12 @@ function createSanctumMistMaterial(): THREE.ShaderMaterial {
         float n1 = noise(p);
         float n2 = noise(p * 2.1 + vec2(uTime * 0.25, -uTime * 0.55));
         float wisp = smoothstep(0.28, 0.88, n1 * 0.62 + n2 * 0.48);
-        float vFade = smoothstep(0.0, 0.16, vUv.y) * pow(1.0 - vUv.y, 1.85);
-        float fresnel = pow(abs(dot(normalize(vNormal), normalize(vViewDir))), 0.55);
-        vec3 col = mix(uColor, vec3(0.86, 0.96, 1.0), wisp * 0.50) * 1.35;
-        float alpha = wisp * vFade * fresnel * 0.21;
+        float vFade = smoothstep(0.0, 0.16, vUv.y) * pow(max(1.0 - vUv.y, 1e-4), 1.85);
+        vec3 n = vNormal / max(length(vNormal), 1e-5);
+        vec3 v = vViewDir / max(length(vViewDir), 1e-5);
+        float fresnel = pow(max(abs(dot(n, v)), 1e-4), 0.55);
+        vec3 col = clamp(mix(uColor, vec3(0.86, 0.96, 1.0), wisp * 0.50) * 1.35, vec3(0.0), vec3(6.0));
+        float alpha = clamp(wisp * vFade * fresnel * 0.21, 0.0, 1.0);
         gl_FragColor = vec4(col, alpha);
       }
     `,

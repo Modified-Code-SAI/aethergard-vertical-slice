@@ -98,7 +98,7 @@ export class GPUParticleSystem {
           float normAge = age * invLife;
 
           if (age < 0.0 || normAge >= 1.0) {
-            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
             vAlpha = 0.0;
             vColor = vec3(0.0);
             return;
@@ -126,10 +126,10 @@ export class GPUParticleSystem {
           float fadeIn = smoothstep(0.0, 0.09, normAge);
           float fadeOut = 1.0 - smoothstep(0.45, 1.0, normAge);
           float softFloor = smoothstep(-0.08, 0.14, worldPos.y);
-          vAlpha = fadeIn * fadeOut * softFloor;
+          vAlpha = clamp(fadeIn * fadeOut * softFloor, 0.0, 1.0);
 
           float size = aSpawnPosSize.w * (0.45 + 0.85 * sin(normAge * 2.5)) * (1.0 - normAge * 0.45);
-          vColor = mix(aColorStart.rgb, aColorEnd.rgb, smoothstep(0.0, 0.85, normAge));
+          vColor = max(mix(aColorStart.rgb, aColorEnd.rgb, smoothstep(0.0, 0.85, normAge)), vec3(0.0));
 
           // Camera-facing billboard expansion in view space + AAA near-camera soft fade!
           vec4 mvCenter = modelViewMatrix * vec4(worldPos, 1.0);
@@ -148,12 +148,14 @@ export class GPUParticleSystem {
         void main() {
           vec2 d = (vUv - 0.5) * 2.0;
           float r2 = dot(d, d);
-          if (r2 > 1.0) discard;
-          // Crisp incandescent core + smooth Gaussian halo (zero boxy quad edges!)
-          float core = exp(-r2 * 4.8);
-          float halo = pow(1.0 - r2, 2.2) * 0.65;
+          float rim = clamp(1.0 - r2, 0.0, 1.0);
+          if (rim <= 0.002 || vAlpha <= 0.002) discard;
+          // Crisp incandescent core + NaN-proof polynomial halo (zero pow(0, frac) GPU hazards!)
+          float core = exp(-r2 * 5.2) * smoothstep(1.0, 0.52, r2);
+          float halo = rim * rim * 0.56;
           float mask = core + halo;
-          gl_FragColor = vec4(vColor * mask, vAlpha * mask);
+          vec3 col = clamp(vColor * mask, vec3(0.0), vec3(8.5));
+          gl_FragColor = vec4(col, clamp(vAlpha * mask, 0.0, 1.0));
         }
       `,
     });

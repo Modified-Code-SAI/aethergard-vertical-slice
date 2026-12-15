@@ -12,47 +12,145 @@ export type SoundId =
   | 'sword_hit'
   | 'shield_raise'
   | 'shield_block'
+  | 'shield_break'
   | 'consecrate_slam'
   | 'valiant_charge'
   | 'solar_judgment'
+  | 'step_plate'
+  | 'step_boot'
   | 'footstep_stone'
+  | 'jump_effort'
+  | 'land_plate'
+  | 'land_boot'
   | 'hit_confirm'
+  | 'crit_confirm'
   | 'elim_chime';
 
+const SOUND_MANIFEST: Record<Exclude<SoundId, 'footstep_stone'>, readonly string[]> = {
+  astral_bolt: ['astral_bolt_1.wav', 'astral_bolt_2.wav', 'astral_bolt_3.wav'],
+  pyroclasm_cast: ['pyroclasm_cast.wav'],
+  pyroclasm_boom: ['pyroclasm_boom_1.wav', 'pyroclasm_boom_2.wav'],
+  singularity_open: ['singularity_open.wav'],
+  phase_blink: ['phase_blink.wav'],
+  supernova_cast: ['supernova_cast.wav'],
+  supernova_impact: ['supernova_impact.wav'],
+  sword_cleave: ['sword_cleave_1.wav', 'sword_cleave_2.wav', 'sword_cleave_3.wav'],
+  sword_hit: ['sword_hit_1.wav', 'sword_hit_2.wav', 'sword_hit_3.wav'],
+  shield_raise: ['shield_raise.wav'],
+  shield_block: ['shield_block_1.wav', 'shield_block_2.wav', 'shield_block_3.wav'],
+  shield_break: ['shield_break.wav'],
+  consecrate_slam: ['consecrate_slam.wav'],
+  valiant_charge: ['valiant_charge.wav'],
+  solar_judgment: ['solar_judgment.wav'],
+  step_plate: ['step_plate_1.wav', 'step_plate_2.wav', 'step_plate_3.wav', 'step_plate_4.wav'],
+  step_boot: ['step_boot_1.wav', 'step_boot_2.wav', 'step_boot_3.wav', 'step_boot_4.wav'],
+  jump_effort: ['jump_effort.wav'],
+  land_plate: ['land_plate.wav'],
+  land_boot: ['land_boot.wav'],
+  hit_confirm: ['hit_confirm.wav'],
+  crit_confirm: ['crit_confirm.wav'],
+  elim_chime: ['elim_chime.wav'],
+};
+
+const SPECIAL_ASSETS = {
+  ir: 'citadel_ir.wav',
+  ambient: 'ambient_citadel.wav',
+} as const;
+
+const HEAVY_DUCK_SOUNDS = new Set<SoundId>([
+  'solar_judgment',
+  'supernova_impact',
+  'pyroclasm_boom',
+  'consecrate_slam',
+  'shield_break',
+]);
+
+const BASE_AMBIENT_GAIN = 0.24;
+
 /**
- * 3D HRTF Spatial Web Audio Engine with:
- * - Zero external audio file failure risk (offline multi-layered Transient + Body + Tail synthesis)
- * - Procedural stereo Citadel Courtyard convolution reverb (ConvolverNode)
- * - Camera-synced AudioListener with smooth setTargetAtTime anti-zipper interpolation
- * - Raycast BVH geometry occlusion (20 kHz unobstructed -> 800 Hz stone-occluded LPF)
- * - Micro-variation (pitch 0.93-1.07, gain +/- 1.5 dB) & -3 dB master DynamicsCompressor limiter
+ * Studio-Grade 3D HRTF Spatial Audio Engine:
+ * - Parallel preloading & decoding of 40 offline-mastered Foley, modal steel & elemental WAV assets
+ * - Non-repeating round-robin variant playback (zero machine-gun repetition on steps/strikes)
+ * - Real stereo Sunlit Citadel courtyard convolution reverb (citadel_ir.wav)
+ * - Distance-based air-absorption LPF (20 kHz near -> 2.6 kHz far, 820 Hz stone-occluded)
+ * - Dynamic wet/dry courtyard reverb scaling based on distance and occlusion
+ * - Seamless stereo ambient soundscape loop with dynamic ducking on ultimate detonations
+ * - -3 dB master DynamicsCompressor limiter and graceful mute / headless fallback
  */
 export class SpatialSoundEngine {
   private ctx: AudioContext | null = null;
+  private masterGain: GainNode | null = null;
   private sfxBus: GainNode | null = null;
-  private reverbSend: GainNode | null = null;
-  private buffers = new Map<SoundId, AudioBuffer>();
+  private convolver: ConvolverNode | null = null;
+  private reverbBus: GainNode | null = null;
+  private ambientGain: GainNode | null = null;
+  private ambientSource: AudioBufferSourceNode | null = null;
+
+  private rawAudioBytes = new Map<string, ArrayBuffer>();
+  private soundBanks = new Map<SoundId, AudioBuffer[]>();
+  private lastVariantIdx = new Map<SoundId, number>();
+  private irBuffer: AudioBuffer | null = null;
+  private ambientBuffer: AudioBuffer | null = null;
+
+  private preloadPromise: Promise<void> | null = null;
+  private decodeStarted = false;
   private activeVoices = 0;
   private unlocked = false;
+  private muted = false;
+  private duckRecoverTimer: number | null = null;
 
+  private readonly listenerPos = new THREE.Vector3(0, 2, 18);
   private readonly tmpForward = new THREE.Vector3();
   private readonly tmpUp = new THREE.Vector3();
-  private readonly tmpPos = new THREE.Vector3();
+
+  /**
+   * Fetch all 40 studio WAV binaries in parallel during initial boot so audio decoding
+   * happens instantaneously the moment the user clicks to enter the arena.
+   */
+  public preloadAudio(): Promise<void> {
+    if (this.preloadPromise) return this.preloadPromise;
+
+    const allFiles = new Set<string>([SPECIAL_ASSETS.ir, SPECIAL_ASSETS.ambient]);
+    for (const files of Object.values(SOUND_MANIFEST)) {
+      for (const f of files) allFiles.add(f);
+    }
+
+    this.preloadPromise = Promise.allSettled(
+      Array.from(allFiles).map(async (file) => {
+        const res = await fetch(`./audio/${file}`);
+        if (!res.ok) return;
+        const buf = await res.arrayBuffer();
+        this.rawAudioBytes.set(file, buf);
+      })
+    ).then(() => {
+      if (this.ctx && this.unlocked) {
+        void this.decodeLoadedAssets(this.ctx);
+      }
+    });
+
+    return this.preloadPromise;
+  }
 
   public unlock(): void {
     if (this.unlocked) {
       if (this.ctx && this.ctx.state === 'suspended') {
         void this.ctx.resume();
       }
+      if (this.ctx && !this.decodeStarted && this.rawAudioBytes.size > 0) {
+        void this.decodeLoadedAssets(this.ctx);
+      }
       return;
     }
+
     try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return;
       const ctx = new AudioCtx();
       this.ctx = ctx;
 
-      // Master -3 dB safety limiter preventing clipping during chaotic ultimate explosions
+      // Master safety limiter preventing clipping during chaotic ultimate clashes
       const limiter = ctx.createDynamicsCompressor();
       limiter.threshold.value = -3.0;
       limiter.knee.value = 6.0;
@@ -61,119 +159,284 @@ export class SpatialSoundEngine {
       limiter.release.value = 0.14;
       limiter.connect(ctx.destination);
 
+      const masterGain = ctx.createGain();
+      masterGain.gain.value = this.muted ? 0.0 : 1.0;
+      masterGain.connect(limiter);
+      this.masterGain = masterGain;
+
+      // Dry spatial SFX bus
       const sfxBus = ctx.createGain();
-      sfxBus.gain.value = 0.78;
-      sfxBus.connect(limiter);
+      sfxBus.gain.value = 0.88;
+      sfxBus.connect(masterGain);
       this.sfxBus = sfxBus;
 
-      // Procedural stereo stone-courtyard impulse response (1.55s airy sunlit decay)
+      // Stereo Sunlit Citadel convolution reverb bus (initial fallback IR swapped once citadel_ir.wav decodes)
       const convolver = ctx.createConvolver();
-      convolver.buffer = this.buildCitadelImpulseResponse(ctx, 1.55);
-      const reverbSend = ctx.createGain();
-      reverbSend.gain.value = 0.24;
-      reverbSend.connect(convolver);
-      convolver.connect(limiter);
-      this.reverbSend = reverbSend;
+      convolver.buffer = this.buildFallbackImpulseResponse(ctx, 1.35);
+      this.convolver = convolver;
 
-      this.bakeAllSoundBanks(ctx);
+      const reverbBus = ctx.createGain();
+      reverbBus.gain.value = 0.85;
+      reverbBus.connect(convolver);
+      convolver.connect(masterGain);
+      this.reverbBus = reverbBus;
+
+      // Dedicated ambient courtyard soundscape bus
+      const ambientGain = ctx.createGain();
+      ambientGain.gain.value = 0.0;
+      ambientGain.connect(masterGain);
+      this.ambientGain = ambientGain;
+
       this.unlocked = true;
       if (ctx.state === 'suspended') {
         void ctx.resume();
       }
+
+      // Kick off preload if caller didn't call preloadAudio() yet, then decode everything
+      if (!this.preloadPromise) {
+        void this.preloadAudio();
+      } else {
+        void this.decodeLoadedAssets(ctx);
+      }
     } catch {
-      // Headless environments without audio device safely no-op
+      // Headless environments without audio hardware safely no-op
     }
   }
 
+  public isMuted(): boolean {
+    return this.muted;
+  }
+
+  public setMuted(muted: boolean): void {
+    this.muted = muted;
+    if (this.ctx && this.masterGain) {
+      this.masterGain.gain.setTargetAtTime(muted ? 0.0 : 1.0, this.ctx.currentTime, 0.025);
+    }
+  }
+
+  public toggleMute(): boolean {
+    this.setMuted(!this.muted);
+    return this.muted;
+  }
+
   public syncListener(camera: THREE.PerspectiveCamera): void {
+    camera.getWorldPosition(this.listenerPos);
     if (!this.ctx || !this.unlocked) return;
+
     const listener = this.ctx.listener;
     const now = this.ctx.currentTime;
-    camera.getWorldPosition(this.tmpPos);
     camera.getWorldDirection(this.tmpForward);
     this.tmpUp.set(0, 1, 0).applyQuaternion(camera.quaternion);
 
     if (listener.positionX) {
-      listener.positionX.setTargetAtTime(this.tmpPos.x, now, 0.015);
-      listener.positionY.setTargetAtTime(this.tmpPos.y, now, 0.015);
-      listener.positionZ.setTargetAtTime(this.tmpPos.z, now, 0.015);
-      listener.forwardX.setTargetAtTime(this.tmpForward.x, now, 0.015);
-      listener.forwardY.setTargetAtTime(this.tmpForward.y, now, 0.015);
-      listener.forwardZ.setTargetAtTime(this.tmpForward.z, now, 0.015);
-      listener.upX.setTargetAtTime(this.tmpUp.x, now, 0.015);
-      listener.upY.setTargetAtTime(this.tmpUp.y, now, 0.015);
-      listener.upZ.setTargetAtTime(this.tmpUp.z, now, 0.015);
+      listener.positionX.setTargetAtTime(this.listenerPos.x, now, 0.014);
+      listener.positionY.setTargetAtTime(this.listenerPos.y, now, 0.014);
+      listener.positionZ.setTargetAtTime(this.listenerPos.z, now, 0.014);
+      listener.forwardX.setTargetAtTime(this.tmpForward.x, now, 0.014);
+      listener.forwardY.setTargetAtTime(this.tmpForward.y, now, 0.014);
+      listener.forwardZ.setTargetAtTime(this.tmpForward.z, now, 0.014);
+      listener.upX.setTargetAtTime(this.tmpUp.x, now, 0.014);
+      listener.upY.setTargetAtTime(this.tmpUp.y, now, 0.014);
+      listener.upZ.setTargetAtTime(this.tmpUp.z, now, 0.014);
     }
   }
 
   public play3D(
     id: SoundId,
     worldPos: THREE.Vector3,
-    opts?: { gain?: number; pitchBias?: number; occluded?: boolean }
+    opts?: { gain?: number; pitchBias?: number; occluded?: boolean; reverbScale?: number }
   ): void {
-    if (!this.ctx || !this.sfxBus || !this.reverbSend || !this.unlocked) return;
-    if (this.activeVoices >= 28) return;
-    const buf = this.buffers.get(id);
+    if (!this.ctx || !this.sfxBus || !this.reverbBus || !this.unlocked) return;
+    if (this.activeVoices >= 32) return;
+
+    const buf = this.pickVariantBuffer(id);
     if (!buf) return;
 
     const ctx = this.ctx;
     const src = ctx.createBufferSource();
     src.buffer = buf;
-    // Anti-fatigue pitch & gain micro-variation
-    const pitchJitter = 0.94 + Math.random() * 0.12;
+
+    // Subtle organic micro-variation (the multi-variant studio assets carry the primary timbre diversity)
+    const pitchJitter = 0.965 + Math.random() * 0.07;
     src.playbackRate.value = pitchJitter * (opts?.pitchBias ?? 1.0);
 
-    const voiceGain = ctx.createGain();
-    const baseGain = (opts?.gain ?? 0.85) * (0.88 + Math.random() * 0.24);
-    voiceGain.gain.value = opts?.occluded ? baseGain * 0.62 : baseGain;
+    const dist = this.listenerPos.distanceTo(worldPos);
+    const occluded = Boolean(opts?.occluded);
 
-    // Acoustic wall-occlusion low-pass filter (20 kHz clear -> 850 Hz stone-occluded)
+    const voiceGain = ctx.createGain();
+    const baseGain = (opts?.gain ?? 0.88) * (0.93 + Math.random() * 0.14);
+    voiceGain.gain.value = occluded ? baseGain * 0.56 : baseGain;
+
+    // Physical air-absorption + stone-wall occlusion low-pass filter
     const lpf = ctx.createBiquadFilter();
     lpf.type = 'lowpass';
-    lpf.frequency.value = opts?.occluded ? 850 : 20000;
-    lpf.Q.value = 0.7;
+    if (occluded) {
+      lpf.frequency.value = 820;
+      lpf.Q.value = 0.65;
+    } else {
+      const distNorm = Math.min(1, Math.max(0, (dist - 3.0) / 37.0));
+      // Smooth exponential high-frequency air rolloff: 20 kHz close -> 2.6 kHz far across courtyard
+      lpf.frequency.value = 20000 * Math.pow(2600 / 20000, distNorm);
+      lpf.Q.value = 0.55;
+    }
 
     // True 3D HRTF spatializer
     const panner = ctx.createPanner();
     panner.panningModel = 'HRTF';
     panner.distanceModel = 'inverse';
-    panner.refDistance = 2.2;
+    panner.refDistance = 2.4;
     panner.maxDistance = 85;
-    panner.rolloffFactor = 1.15;
+    panner.rolloffFactor = 1.12;
     panner.positionX.value = worldPos.x;
     panner.positionY.value = worldPos.y;
     panner.positionZ.value = worldPos.z;
+
+    // Distance-scaled courtyard cathedral reverb send (close = crisp dry punch, far = lush stone echo)
+    const distWet = 0.15 + Math.min(0.38, Math.max(0, (dist - 3.5) * 0.016)) + (occluded ? 0.12 : 0.0);
+    const sendGain = ctx.createGain();
+    sendGain.gain.value = distWet * (opts?.reverbScale ?? 1.0);
 
     src.connect(voiceGain);
     voiceGain.connect(lpf);
     lpf.connect(panner);
     panner.connect(this.sfxBus);
-    panner.connect(this.reverbSend);
+    panner.connect(sendGain);
+    sendGain.connect(this.reverbBus);
+
+    // Cinema dynamic ducking of ambient wind/hearth bed on heavy detonations & ultimates
+    if (HEAVY_DUCK_SOUNDS.has(id) && dist < 28) {
+      this.duckAmbient(id === 'solar_judgment' || id === 'supernova_impact' ? 1.55 : 0.9);
+    }
 
     this.activeVoices++;
     src.onended = () => {
       this.activeVoices = Math.max(0, this.activeVoices - 1);
       src.disconnect();
+      voiceGain.disconnect();
+      lpf.disconnect();
       panner.disconnect();
+      sendGain.disconnect();
     };
     src.start();
   }
 
-  public playUI(id: SoundId, gain = 0.45, pitch = 1.0): void {
+  public playUI(id: SoundId, gain = 0.48, pitch = 1.0): void {
     if (!this.ctx || !this.sfxBus || !this.unlocked) return;
-    const buf = this.buffers.get(id);
+    const buf = this.pickVariantBuffer(id);
     if (!buf) return;
+
     const src = this.ctx.createBufferSource();
     src.buffer = buf;
-    src.playbackRate.value = pitch * (0.97 + Math.random() * 0.06);
+    src.playbackRate.value = pitch * (0.98 + Math.random() * 0.04);
+
     const g = this.ctx.createGain();
     g.gain.value = gain;
+
     src.connect(g);
     g.connect(this.sfxBus);
+    src.onended = () => {
+      src.disconnect();
+      g.disconnect();
+    };
     src.start();
   }
 
-  private buildCitadelImpulseResponse(ctx: AudioContext, durationSec: number): AudioBuffer {
+  private pickVariantBuffer(id: SoundId): AudioBuffer | null {
+    const resolvedId: SoundId = id === 'footstep_stone' ? 'step_boot' : id;
+    const variants = this.soundBanks.get(resolvedId);
+    if (!variants || variants.length === 0) return null;
+    if (variants.length === 1) return variants[0];
+
+    const prev = this.lastVariantIdx.get(resolvedId) ?? -1;
+    // Non-repeating round-robin shuffle
+    const step = 1 + Math.floor(Math.random() * (variants.length - 1));
+    const idx = prev < 0 ? Math.floor(Math.random() * variants.length) : (prev + step) % variants.length;
+    this.lastVariantIdx.set(resolvedId, idx);
+    return variants[idx];
+  }
+
+  private duckAmbient(holdSec: number): void {
+    if (!this.ctx || !this.ambientGain || !this.ambientSource) return;
+    const now = this.ctx.currentTime;
+    this.ambientGain.gain.cancelScheduledValues(now);
+    this.ambientGain.gain.setTargetAtTime(0.06, now, 0.05);
+    if (this.duckRecoverTimer !== null) {
+      window.clearTimeout(this.duckRecoverTimer);
+    }
+    this.duckRecoverTimer = window.setTimeout(() => {
+      if (this.ctx && this.ambientGain) {
+        this.ambientGain.gain.setTargetAtTime(BASE_AMBIENT_GAIN, this.ctx.currentTime, 0.35);
+      }
+      this.duckRecoverTimer = null;
+    }, Math.round(holdSec * 1000));
+  }
+
+  private async decodeLoadedAssets(ctx: AudioContext): Promise<void> {
+    if (this.decodeStarted) return;
+    this.decodeStarted = true;
+
+    const decodeFile = async (file: string): Promise<AudioBuffer | null> => {
+      const bytes = this.rawAudioBytes.get(file);
+      if (!bytes) return null;
+      try {
+        // Clone ArrayBuffer because Web Audio detaches transferred buffers on decode
+        return await ctx.decodeAudioData(bytes.slice(0));
+      } catch {
+        return null;
+      }
+    };
+
+    // 1. Decode stereo courtyard impulse response & seamless ambient soundscape first
+    const [irBuf, ambBuf] = await Promise.all([
+      decodeFile(SPECIAL_ASSETS.ir),
+      decodeFile(SPECIAL_ASSETS.ambient),
+    ]);
+
+    if (irBuf && this.convolver) {
+      this.irBuffer = irBuf;
+      this.convolver.buffer = irBuf;
+    }
+
+    if (ambBuf) {
+      this.ambientBuffer = ambBuf;
+      this.startAmbientLoop();
+    }
+
+    // 2. Decode all 23 multi-variant combat, spell, Foley, and UI sound banks in parallel
+    const entries = Object.entries(SOUND_MANIFEST) as [Exclude<SoundId, 'footstep_stone'>, readonly string[]][];
+    await Promise.all(
+      entries.map(async ([soundId, files]) => {
+        const decoded = await Promise.all(files.map((f) => decodeFile(f)));
+        const valid = decoded.filter((b): b is AudioBuffer => b !== null);
+        if (valid.length > 0) {
+          this.soundBanks.set(soundId, valid);
+        }
+      })
+    );
+
+    // Release raw compressed copies once decoded into Web Audio memory
+    if (this.irBuffer || this.soundBanks.size > 0) {
+      this.rawAudioBytes.clear();
+    }
+  }
+
+  private startAmbientLoop(): void {
+    if (!this.ctx || !this.ambientGain || !this.ambientBuffer || this.ambientSource) return;
+    try {
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.ambientBuffer;
+      src.loop = true;
+      src.connect(this.ambientGain);
+      src.start();
+      this.ambientSource = src;
+      // Gentle 1.1s fade-in upon entering the Sunlit Citadel
+      this.ambientGain.gain.setTargetAtTime(BASE_AMBIENT_GAIN, this.ctx.currentTime, 0.42);
+    } catch {
+      // Safe no-op
+    }
+  }
+
+  private buildFallbackImpulseResponse(ctx: AudioContext, durationSec: number): AudioBuffer {
     const sr = ctx.sampleRate;
     const len = Math.floor(sr * durationSec);
     const buf = ctx.createBuffer(2, len, sr);
@@ -184,244 +447,10 @@ export class SpatialSoundEngine {
         const t = i / len;
         const env = Math.pow(1 - t, 2.8);
         const white = Math.random() * 2 - 1;
-        // Progressive stone air-absorption low-pass damping
-        lp = lp * 0.68 + white * 0.32;
-        data[i] = lp * env * 0.42;
+        lp = lp * 0.72 + white * 0.28;
+        data[i] = lp * env * 0.35;
       }
     }
     return buf;
-  }
-
-  /**
-   * Multi-layered Transient + Body + Tail composite buffer generator (zero raw single oscillators!).
-   */
-  private synthLayeredBuffer(
-    ctx: AudioContext,
-    durationSec: number,
-    renderFn: (t: number, dt: number, noise: number) => number
-  ): AudioBuffer {
-    const sr = ctx.sampleRate;
-    const len = Math.floor(sr * durationSec);
-    const buf = ctx.createBuffer(1, len, sr);
-    const ch = buf.getChannelData(0);
-    const dt = 1 / sr;
-    let peak = 0.001;
-
-    for (let i = 0; i < len; i++) {
-      const t = i * dt;
-      const noise = Math.random() * 2 - 1;
-      const v = renderFn(t, dt, noise);
-      ch[i] = v;
-      const av = Math.abs(v);
-      if (av > peak) peak = av;
-    }
-    const norm = 0.85 / peak;
-    for (let i = 0; i < len; i++) {
-      ch[i] = Math.tanh(ch[i] * norm * 1.15);
-    }
-    return buf;
-  }
-
-  private bakeAllSoundBanks(ctx: AudioContext): void {
-    // 1. Astral Bolt: Crystalline chime transient + resonant arcane snap + shimmer tail
-    this.buffers.set(
-      'astral_bolt',
-      this.synthLayeredBuffer(ctx, 0.34, (t, _dt, n) => {
-        const trans = n * Math.exp(-t * 95) * 0.55;
-        const body = Math.sin(2 * Math.PI * (740 * Math.exp(-t * 5.5) + 190) * t) * Math.exp(-t * 14) * 0.7;
-        const tail =
-          (Math.sin(2 * Math.PI * 1280 * t) + 0.5 * Math.sin(2 * Math.PI * 1920 * t)) *
-          Math.exp(-t * 11) *
-          0.32;
-        return trans + body + tail;
-      })
-    );
-
-    // 2. Pyroclasm Cast: Whooshing flame ignition + deep sub swell
-    this.buffers.set(
-      'pyroclasm_cast',
-      this.synthLayeredBuffer(ctx, 0.52, (t, _dt, n) => {
-        const whoosh = n * Math.sin(Math.min(1, t / 0.45) * Math.PI) * 0.65;
-        const sub = Math.sin(2 * Math.PI * (120 + t * 90) * t) * Math.exp(-t * 4.5) * 0.75;
-        const crackle = Math.sin(2 * Math.PI * 520 * t + n * 1.4) * Math.exp(-t * 8) * 0.25;
-        return whoosh + sub + crackle;
-      })
-    );
-
-    // 3. Pyroclasm Boom: Heavy impact transient + visceral sub-bass punch + roaring fire tail
-    this.buffers.set(
-      'pyroclasm_boom',
-      this.synthLayeredBuffer(ctx, 0.95, (t, _dt, n) => {
-        const crack = n * Math.exp(-t * 55) * 0.9;
-        const subPunch = Math.sin(2 * Math.PI * (145 * Math.exp(-t * 9) + 36) * t) * Math.exp(-t * 4.2) * 1.1;
-        const fireTail = n * (0.4 + 0.6 * Math.sin(t * 28)) * Math.exp(-t * 3.1) * 0.48;
-        return crack + subPunch + fireTail;
-      })
-    );
-
-    // 4. Singularity Open: Harmonic gravity warp + deep inverted resonance
-    this.buffers.set(
-      'singularity_open',
-      this.synthLayeredBuffer(ctx, 0.85, (t, _dt, n) => {
-        const warp = Math.sin(2 * Math.PI * (85 + 240 * Math.pow(t, 0.6)) * t) * Math.exp(-t * 2.8) * 0.75;
-        const choir =
-          (Math.sin(2 * Math.PI * 330 * t) + Math.sin(2 * Math.PI * 495 * t)) *
-          Math.exp(-t * 3.5) *
-          0.35;
-        const grit = n * Math.exp(-t * 14) * 0.35;
-        return warp + choir + grit;
-      })
-    );
-
-    // 5. Phase Blink: Crisp spatial tear + glassy high harmonic zip
-    this.buffers.set(
-      'phase_blink',
-      this.synthLayeredBuffer(ctx, 0.32, (t, _dt, n) => {
-        const snap = n * Math.exp(-t * 85) * 0.6;
-        const sweep = Math.sin(2 * Math.PI * (320 + 1850 * t) * t) * Math.exp(-t * 12) * 0.65;
-        const sub = Math.sin(2 * Math.PI * 110 * t) * Math.exp(-t * 18) * 0.5;
-        return snap + sweep + sub;
-      })
-    );
-
-    // 6. Supernova Cast & Impact: Monumental arcane bass drop + crystalline bell choir
-    this.buffers.set(
-      'supernova_cast',
-      this.synthLayeredBuffer(ctx, 0.9, (t, _dt, n) => {
-        const swell = Math.sin(2 * Math.PI * (160 + t * 420) * t) * Math.min(1, t * 4) * Math.exp(-t * 1.8);
-        const bell = Math.sin(2 * Math.PI * 880 * t) * Math.exp(-t * 3.5) * 0.35;
-        return swell * 0.7 + bell + n * Math.exp(-t * 5) * 0.25;
-      })
-    );
-
-    this.buffers.set(
-      'supernova_impact',
-      this.synthLayeredBuffer(ctx, 1.45, (t, _dt, n) => {
-        const boom = Math.sin(2 * Math.PI * (180 * Math.exp(-t * 6.5) + 32) * t) * Math.exp(-t * 2.1) * 1.25;
-        const shatter = n * Math.exp(-t * 28) * 0.95;
-        const shimmer =
-          (Math.sin(2 * Math.PI * 660 * t) + Math.sin(2 * Math.PI * 990 * t) + Math.sin(2 * Math.PI * 1320 * t)) *
-          Math.exp(-t * 2.4) *
-          0.3;
-        const rumble = n * Math.exp(-t * 2.2) * 0.4;
-        return boom + shatter + shimmer + rumble;
-      })
-    );
-
-    // 7. Greatsword Cleave: Heavy metallic air-slice + radiant bell ring
-    this.buffers.set(
-      'sword_cleave',
-      this.synthLayeredBuffer(ctx, 0.36, (t, _dt, n) => {
-        const whoosh = n * Math.sin(Math.min(1, t / 0.28) * Math.PI) * 0.75;
-        const steel = Math.sin(2 * Math.PI * (420 * Math.exp(-t * 4) + 180) * t) * Math.exp(-t * 12) * 0.45;
-        const radiant = Math.sin(2 * Math.PI * 1046 * t) * Math.exp(-t * 16) * 0.25;
-        return whoosh + steel + radiant;
-      })
-    );
-
-    // 8. Sword Hit: Visceral armor crunch + steel ring + low thud
-    this.buffers.set(
-      'sword_hit',
-      this.synthLayeredBuffer(ctx, 0.32, (t, _dt, n) => {
-        const crunch = n * Math.exp(-t * 68) * 0.85;
-        const thud = Math.sin(2 * Math.PI * (140 * Math.exp(-t * 15) + 55) * t) * Math.exp(-t * 14) * 0.9;
-        const ring = Math.sin(2 * Math.PI * 1480 * t) * Math.exp(-t * 18) * 0.35;
-        return crunch + thud + ring;
-      })
-    );
-
-    // 9. Aegis Shield Raise & Block: Resonant golden energy chord + crystalline deflect clang
-    this.buffers.set(
-      'shield_raise',
-      this.synthLayeredBuffer(ctx, 0.42, (t, _dt, n) => {
-        const chord =
-          (Math.sin(2 * Math.PI * 392 * t) + Math.sin(2 * Math.PI * 587 * t)) * Math.exp(-t * 7) * 0.55;
-        const shimmer = n * Math.exp(-t * 32) * 0.3;
-        return chord + shimmer;
-      })
-    );
-
-    this.buffers.set(
-      'shield_block',
-      this.synthLayeredBuffer(ctx, 0.42, (t, _dt, n) => {
-        const clang =
-          (Math.sin(2 * Math.PI * 1174 * t) + 0.6 * Math.sin(2 * Math.PI * 1760 * t)) * Math.exp(-t * 11) * 0.75;
-        const thump = Math.sin(2 * Math.PI * 165 * t) * Math.exp(-t * 22) * 0.65;
-        return clang + thump + n * Math.exp(-t * 70) * 0.45;
-      })
-    );
-
-    // 10. Consecrate Slam: Heavy stone impact + cathedral golden harmonic chime
-    this.buffers.set(
-      'consecrate_slam',
-      this.synthLayeredBuffer(ctx, 0.95, (t, _dt, n) => {
-        const slam = Math.sin(2 * Math.PI * (130 * Math.exp(-t * 12) + 42) * t) * Math.exp(-t * 5.5) * 1.0;
-        const crack = n * Math.exp(-t * 45) * 0.7;
-        const hymn =
-          (Math.sin(2 * Math.PI * 523.25 * t) +
-            0.7 * Math.sin(2 * Math.PI * 659.25 * t) +
-            0.5 * Math.sin(2 * Math.PI * 783.99 * t)) *
-          Math.exp(-t * 2.5) *
-          0.42;
-        return slam + crack + hymn;
-      })
-    );
-
-    // 11. Valiant Charge: Armored dash rush + heroic brass-like swell
-    this.buffers.set(
-      'valiant_charge',
-      this.synthLayeredBuffer(ctx, 0.48, (t, _dt, n) => {
-        const rush = n * Math.exp(-t * 6.5) * 0.65;
-        const horn = (Math.sin(2 * Math.PI * 261.6 * t) + 0.5 * Math.sin(2 * Math.PI * 523.2 * t)) * Math.exp(-t * 5.2) * 0.55;
-        return rush + horn;
-      })
-    );
-
-    // 12. Solar Judgment Ultimate: Cataclysmic solar anvil strike + roaring golden flare
-    this.buffers.set(
-      'solar_judgment',
-      this.synthLayeredBuffer(ctx, 1.5, (t, _dt, n) => {
-        const anvil = Math.sin(2 * Math.PI * (220 * Math.exp(-t * 8) + 38) * t) * Math.exp(-t * 2.2) * 1.3;
-        const burst = n * Math.exp(-t * 22) * 0.95;
-        const chord =
-          (Math.sin(2 * Math.PI * 440 * t) +
-            0.8 * Math.sin(2 * Math.PI * 554.37 * t) +
-            0.7 * Math.sin(2 * Math.PI * 659.25 * t) +
-            0.5 * Math.sin(2 * Math.PI * 880 * t)) *
-          Math.exp(-t * 2.0) *
-          0.45;
-        return anvil + burst + chord + n * Math.exp(-t * 2.6) * 0.35;
-      })
-    );
-
-    // 13. Stone Footstep (Armored Sabaton / Boot tap on Citadel flagstones)
-    this.buffers.set(
-      'footstep_stone',
-      this.synthLayeredBuffer(ctx, 0.14, (t, _dt, n) => {
-        const click = n * Math.exp(-t * 95) * 0.65;
-        const stone = Math.sin(2 * Math.PI * (165 * Math.exp(-t * 25) + 65) * t) * Math.exp(-t * 36) * 0.7;
-        return click + stone;
-      })
-    );
-
-    // 14. Crisp Paladins Hit-Confirm Tick & Elimination Chime
-    this.buffers.set(
-      'hit_confirm',
-      this.synthLayeredBuffer(ctx, 0.09, (t, _dt, n) => {
-        const tick = Math.sin(2 * Math.PI * 1680 * t) * Math.exp(-t * 55) * 0.75;
-        const snap = n * Math.exp(-t * 140) * 0.35;
-        return tick + snap;
-      })
-    );
-
-    this.buffers.set(
-      'elim_chime',
-      this.synthLayeredBuffer(ctx, 0.55, (t) => {
-        const a = Math.sin(2 * Math.PI * 587.33 * t) * Math.exp(-t * 6.5) * 0.5;
-        const b = t > 0.09 ? Math.sin(2 * Math.PI * 880 * (t - 0.09)) * Math.exp(-(t - 0.09) * 5.2) * 0.65 : 0;
-        const c = t > 0.17 ? Math.sin(2 * Math.PI * 1174.66 * (t - 0.17)) * Math.exp(-(t - 0.17) * 4.5) * 0.6 : 0;
-        return a + b + c;
-      })
-    );
   }
 }

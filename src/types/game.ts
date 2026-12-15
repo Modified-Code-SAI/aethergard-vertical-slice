@@ -31,6 +31,13 @@ export interface HeroConfig {
   height: number;
   hipHeight: number;
   capsuleRadius: number;
+  massKg: number;
+  groundAccel: number;
+  groundDecel: number;
+  airAccel: number;
+  backpedalScale: number;
+  strafeScale: number;
+  knockbackResist: number;
   accentHex: string;
   abilities: Record<AbilitySlot, AbilityDef>;
 }

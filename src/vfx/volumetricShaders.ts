@@ -77,19 +77,20 @@ export function createVolumetricOrbMaterial(
 
       void main() {
         vec3 ro = vLocalCam;
-        vec3 rd = normalize(vLocalPos - vLocalCam);
+        vec3 rayVec = vLocalPos - vLocalCam;
+        vec3 rd = rayVec / max(length(rayVec), 1e-5);
 
         // Intersect unit sphere r = 1.0 in local space
         float b = dot(ro, rd);
         float c = dot(ro, ro) - 1.0;
         float h = b * b - c;
         if (h < 0.0) discard;
-        h = sqrt(h);
+        h = sqrt(max(h, 0.0));
         float tNear = max(0.0, -b - h);
         float tFar = -b + h;
 
         const int STEPS = 20;
-        float dt = (tFar - tNear) / float(STEPS);
+        float dt = max((tFar - tNear) / float(STEPS), 0.0);
         // Interleaved gradient noise jitter prevents banding at compact step counts
         float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
         float t = tNear + dt * jitter;
@@ -104,7 +105,7 @@ export function createVolumetricOrbMaterial(
             float n = fbm3(p * 2.8 + vec3(0.0, -uTime * 2.4, 0.0));
             float radial = 1.0 - r;
             float density = clamp((radial * 1.45 + (n - 0.42) * 0.95), 0.0, 1.0);
-            density = pow(density, 1.55);
+            density = pow(max(density, 1e-4), 1.55) * step(0.001, density);
 
             // Blackbody / Arcane thermal ramp: outer -> mid -> incandescent white-hot core
             vec3 sampleCol = mix(uOuterCol, uMidCol, smoothstep(0.12, 0.55, density));
@@ -120,7 +121,7 @@ export function createVolumetricOrbMaterial(
 
         float alpha = clamp(1.0 - trans, 0.0, 1.0);
         if (alpha < 0.01) discard;
-        gl_FragColor = vec4(accum, alpha);
+        gl_FragColor = vec4(clamp(accum, vec3(0.0), vec3(10.0)), alpha);
       }
     `,
   });
@@ -148,8 +149,10 @@ export function createSolarPillarMaterial(colorCore: THREE.Color, colorEdge: THR
       void main() {
         vUv = uv;
         vec4 wp = modelMatrix * vec4(position, 1.0);
-        vNormal = normalize(mat3(modelMatrix) * normal);
-        vViewDir = normalize(cameraPosition - wp.xyz);
+        vec3 wn = mat3(modelMatrix) * normal;
+        vNormal = wn / max(length(wn), 1e-5);
+        vec3 vd = cameraPosition - wp.xyz;
+        vViewDir = vd / max(length(vd), 1e-5);
         gl_Position = projectionMatrix * viewMatrix * wp;
       }
     `,
@@ -166,13 +169,15 @@ export function createSolarPillarMaterial(colorCore: THREE.Color, colorEdge: THR
         float angle = vUv.x * 6.2831853;
         float spiralA = sin(angle * 4.0 + vUv.y * 10.0 - uTime * 9.0) * 0.5 + 0.5;
         float spiralB = sin(angle * 7.0 - vUv.y * 16.0 - uTime * 13.0) * 0.5 + 0.5;
-        float flame = pow(spiralA * 0.65 + spiralB * 0.45, 1.4);
+        float flame = pow(max(spiralA * 0.65 + spiralB * 0.45, 1e-4), 1.4);
 
-        float fresnel = pow(abs(dot(normalize(vNormal), normalize(vViewDir))), 0.85);
-        float verticalFade = smoothstep(0.0, 0.12, vUv.y) * pow(1.0 - vUv.y, 1.15);
+        vec3 n = vNormal / max(length(vNormal), 1e-5);
+        vec3 v = vViewDir / max(length(vViewDir), 1e-5);
+        float fresnel = pow(max(abs(dot(n, v)), 1e-4), 0.85);
+        float verticalFade = smoothstep(0.0, 0.12, vUv.y) * pow(max(1.0 - vUv.y, 1e-4), 1.15);
         float lifeEnv = smoothstep(0.0, 0.08, uAge) * (1.0 - smoothstep(0.55, 1.0, uAge));
 
-        vec3 col = mix(uEdge, uCore, clamp(flame * 0.75 + fresnel * 0.5, 0.0, 1.0)) * 3.4;
+        vec3 col = clamp(mix(uEdge, uCore, clamp(flame * 0.75 + fresnel * 0.5, 0.0, 1.0)) * 3.4, vec3(0.0), vec3(10.0));
         float alpha = clamp((0.35 + flame * 0.65) * fresnel * verticalFade * lifeEnv, 0.0, 1.0);
         gl_FragColor = vec4(col, alpha);
       }
@@ -212,7 +217,8 @@ export function createAegisBarrierMaterial(colorHex: number): THREE.ShaderMateri
         vUv = uv;
         vec4 wp = modelMatrix * vec4(position, 1.0);
         vWorldPos = wp.xyz;
-        vWorldNormal = normalize(mat3(modelMatrix) * normal);
+        vec3 wn = mat3(modelMatrix) * normal;
+        vWorldNormal = wn / max(length(wn), 1e-5);
         gl_Position = projectionMatrix * viewMatrix * wp;
       }
     `,
@@ -229,7 +235,7 @@ export function createAegisBarrierMaterial(colorHex: number): THREE.ShaderMateri
       // Crisp procedural hexagon distance field
       float hexDist(vec2 p) {
         p = abs(p);
-        float c = dot(p, normalize(vec2(1.0, 1.7320508)));
+        float c = dot(p, vec2(0.5, 0.8660254));
         return max(c, p.x);
       }
 
@@ -244,9 +250,11 @@ export function createAegisBarrierMaterial(colorHex: number): THREE.ShaderMateri
       }
 
       void main() {
-        vec3 V = normalize(cameraPosition - vWorldPos);
-        float ndv = abs(dot(normalize(vWorldNormal), V));
-        float fresnel = pow(1.0 - ndv, 2.6);
+        vec3 viewRaw = cameraPosition - vWorldPos;
+        vec3 V = viewRaw / max(length(viewRaw), 1e-5);
+        vec3 N = vWorldNormal / max(length(vWorldNormal), 1e-5);
+        float ndv = clamp(abs(dot(N, V)), 0.0, 1.0);
+        float fresnel = pow(max(1.0 - ndv, 1e-4), 2.6);
 
         // Shield edge border glow
         vec2 centered = (vUv - 0.5) * 2.0;
@@ -257,10 +265,11 @@ export function createAegisBarrierMaterial(colorHex: number): THREE.ShaderMateri
         float hex = hexGrid(vUv * vec2(14.0, 9.0));
         float scan = smoothstep(0.92, 1.0, sin(vUv.y * 12.0 - uTime * 4.5));
 
-        // Crackling golden electric lightning veins across shield barrier!
+        // Crackling golden electric lightning veins across shield barrier (NaN-safe!)
         float boltWaveA = sin(vUv.y * 16.0 + uTime * 9.0 + sin(vUv.x * 22.0 - uTime * 6.0) * 1.4);
         float boltWaveB = sin(vUv.x * 18.0 - uTime * 7.5 + cos(vUv.y * 19.0 + uTime * 8.0) * 1.3);
-        float crackle = pow(1.0 - min(abs(boltWaveA), abs(boltWaveB)), 16.0) * (0.45 + 0.55 * sin(uTime * 19.0 + vUv.x * 11.0));
+        float crackleBase = clamp(1.0 - min(abs(boltWaveA), abs(boltWaveB)), 0.0, 1.0);
+        float crackle = pow(max(crackleBase, 1e-4), 16.0) * (0.45 + 0.55 * sin(uTime * 19.0 + vUv.x * 11.0));
 
         // Dynamic impact ripples at exact hit world coordinates!
         float rippleSum = 0.0;
@@ -269,7 +278,8 @@ export function createAegisBarrierMaterial(colorHex: number): THREE.ShaderMateri
           if (age > 0.0 && age < 0.85) {
             float d = distance(vWorldPos, uHitPoints[i].xyz);
             float waveRadius = age * 3.8;
-            float ring = exp(-pow((d - waveRadius) * 7.5, 2.0)) * (1.0 - age / 0.85);
+            float rd = (d - waveRadius) * 7.5;
+            float ring = exp(-(rd * rd)) * (1.0 - age / 0.85);
             float flash = exp(-d * 3.2) * (1.0 - smoothstep(0.0, 0.25, age));
             rippleSum += (ring * 2.2 + flash * 1.8);
           }
@@ -279,7 +289,7 @@ export function createAegisBarrierMaterial(colorHex: number): THREE.ShaderMateri
         vec3 col = uColor * (1.40 + fresnel * 1.7 + rimGlow * 2.5 + hex * 0.85 + crackle * 2.8 + rippleSum * 3.5);
         col += vec3(1.0, 0.97, 0.86) * (rimGlow * 0.95 + crackle * 1.45 + rippleSum * 1.6);
 
-        gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.96));
+        gl_FragColor = vec4(clamp(col, vec3(0.0), vec3(11.0)), clamp(alpha, 0.0, 0.96));
       }
     `,
   });
@@ -330,25 +340,32 @@ export function createRunicGroundSigilMaterial(
         float rotA = ang + uTime * (uVortex > 0.5 ? 2.4 : 0.65);
         float rotB = ang - uTime * (uVortex > 0.5 ? 3.2 : 1.1);
 
-        // Outer concentric arcane rings + glyph ticks + inward/outward wave pulse
-        float outerRing = exp(-pow((r - 0.92) * 28.0, 2.0));
-        float midRing = exp(-pow((r - 0.66) * 24.0, 2.0));
-        float innerRing = exp(-pow((r - 0.32) * 22.0, 2.0));
+        // Outer concentric arcane rings + glyph ticks + inward/outward wave pulse (NaN-safe squared exponentials!)
+        float dr1 = (r - 0.92) * 28.0;
+        float dr2 = (r - 0.66) * 24.0;
+        float dr3 = (r - 0.32) * 22.0;
+        float outerRing = exp(-(dr1 * dr1));
+        float midRing = exp(-(dr2 * dr2));
+        float innerRing = exp(-(dr3 * dr3));
 
         float glyphs = smoothstep(0.15, 0.6, sin(rotA * 18.0)) * smoothstep(0.68, 0.72, r) * smoothstep(0.90, 0.86, r);
-        float star = exp(-pow(abs(sin(rotB * 4.0)) * 5.0 * r, 2.0)) * smoothstep(0.92, 0.15, r) * 0.55;
+        float st = abs(sin(rotB * 4.0)) * 5.0 * r;
+        float star = exp(-(st * st)) * smoothstep(0.92, 0.15, r) * 0.55;
 
         float waveDir = uVortex > 0.5 ? (r * 5.0 + uTime * 3.8) : (r * 5.0 - uTime * 3.0);
-        float wave = pow(0.5 + 0.5 * sin(waveDir), 4.0) * (1.0 - r * 0.6) * 0.45;
+        float wSin = 0.5 + 0.5 * sin(waveDir);
+        float wSq = wSin * wSin;
+        float wave = (wSq * wSq) * (1.0 - r * 0.6) * 0.45;
 
+        float swSin = 0.5 + 0.5 * sin(ang * 5.0 + r * 14.0 - uTime * 7.5);
         float swirl = uVortex > 0.5
-          ? pow(0.5 + 0.5 * sin(ang * 5.0 + r * 14.0 - uTime * 7.5), 3.0) * (1.0 - r) * 0.85
+          ? (swSin * swSin * swSin) * (1.0 - r) * 0.85
           : 0.0;
 
         float env = smoothstep(0.0, 0.08, uAge) * (1.0 - smoothstep(0.84, 1.0, uAge));
         float pattern = outerRing * 1.4 + midRing * 0.95 + innerRing * 0.8 + glyphs * 1.1 + star + wave + swirl;
 
-        vec3 col = mix(uSecondary, uPrimary, clamp(outerRing + glyphs + innerRing, 0.0, 1.0)) * (1.65 + outerRing * 1.2);
+        vec3 col = clamp(mix(uSecondary, uPrimary, clamp(outerRing + glyphs + innerRing, 0.0, 1.0)) * (1.65 + outerRing * 1.2), vec3(0.0), vec3(9.0));
         float alpha = clamp(pattern * env * 0.92, 0.0, 1.0);
         gl_FragColor = vec4(col, alpha);
       }
@@ -411,12 +428,11 @@ export class RibbonTrail {
         uniform float uIntensity;
         varying vec2 vUv;
         void main() {
-          // vUv.x: 0 = fresh head, 1 = fading tail; vUv.y: 0 = grip, 1 = blazing tip
-          float ageFade = pow(1.0 - vUv.x, 1.8);
+          float ageFade = pow(max(1.0 - vUv.x, 1e-4), 1.8);
           float edgeHot = smoothstep(0.0, 0.85, vUv.y);
-          float alpha = ageFade * (0.25 + edgeHot * 0.75);
-          vec3 col = mix(uColor, vec3(1.0, 0.98, 0.92), pow(edgeHot, 2.2) * 0.65) * uIntensity;
-          gl_FragColor = vec4(col, alpha * 0.88);
+          float alpha = clamp(ageFade * (0.18 + edgeHot * 0.62) * 0.58, 0.0, 1.0);
+          vec3 col = clamp(mix(uColor, vec3(1.0, 0.98, 0.92), (edgeHot * edgeHot) * 0.55) * (uIntensity * 0.72), vec3(0.0), vec3(4.2));
+          gl_FragColor = vec4(col, alpha);
         }
       `,
     });
@@ -451,7 +467,6 @@ export class RibbonTrail {
       this.mesh.visible = false;
       return;
     }
-    // Collapse head forward so ribbon smoothly dissolves rather than popping
     this.activeCount = Math.max(0, this.activeCount - 1);
     if (this.activeCount < 2) {
       this.mesh.visible = false;
@@ -531,12 +546,13 @@ export function createGroundDecalMaterial(colorHex: number, isArcane: boolean): 
         float r = length(p);
         if (r > 1.0) discard;
         float ang = atan(p.y, p.x);
-        float cracks = pow(0.5 + 0.5 * sin(ang * 9.0 + r * 6.0) * cos(ang * 5.0 - r * 9.0), 3.0);
+        float cVal = clamp(0.5 + 0.5 * sin(ang * 9.0 + r * 6.0) * cos(ang * 5.0 - r * 9.0), 0.0, 1.0);
+        float cracks = cVal * cVal * cVal;
         float charMask = smoothstep(1.0, 0.2, r) * 0.78;
         float emberGlow = cracks * smoothstep(0.95, 0.15, r) * uFade;
-        vec3 scorchCol = mix(vec3(0.05, 0.04, 0.05), uColor * (uArcane > 0.5 ? 2.6 : 2.2), emberGlow);
-        float alpha = (charMask * 0.72 + emberGlow * 0.55) * uFade;
-        gl_FragColor = vec4(scorchCol, clamp(alpha, 0.0, 0.92));
+        vec3 scorchCol = clamp(mix(vec3(0.05, 0.04, 0.05), uColor * (uArcane > 0.5 ? 2.6 : 2.2), emberGlow), vec3(0.0), vec3(8.0));
+        float alpha = clamp((charMask * 0.72 + emberGlow * 0.55) * uFade, 0.0, 0.92);
+        gl_FragColor = vec4(scorchCol, alpha);
       }
     `,
   });

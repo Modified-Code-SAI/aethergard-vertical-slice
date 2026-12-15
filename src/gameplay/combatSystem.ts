@@ -108,6 +108,9 @@ export interface ChampionEntity {
   abilityReleased: boolean;
   comboIndex: number;
   comboResetTimer: number;
+  meleeHitIds: Set<string>;
+  meleeComboStep: number;
+  meleeHitPlayed: boolean;
   dashTimer: number;
   dashDir: THREE.Vector3;
   dashHitIds: Set<string>;
@@ -120,6 +123,7 @@ export interface ChampionEntity {
 
 export interface CombatCallbacks {
   onPlayerShake: (amount: number) => void;
+  onPlayerRecoil: (pitchKickRad: number) => void;
   onPlayerHitConfirm: (kind: 'normal' | 'crit' | 'shield' | 'kill') => void;
   onPlayerDamaged: () => void;
   onHitstop: (durationSec: number) => void;
@@ -182,7 +186,8 @@ export class CombatSystem {
       opts.id,
       opts.spawnPos,
       config.capsuleRadius,
-      config.height
+      config.height,
+      config.massKg
     );
     const rig = createHeroVisualRig(opts.heroId, opts.team, this.materials);
     rig.rootGroup.position.copy(opts.spawnPos);
@@ -203,8 +208,8 @@ export class CombatSystem {
     let barrierMesh: THREE.Mesh | null = null;
     let barrierMat: THREE.ShaderMaterial | null = null;
     if (opts.heroId === 'templar') {
-      // Curved heroic Fresnel Hex Energy Shield projected cleanly in front of Templar!
-      const shieldGeo = new THREE.CylinderGeometry(2.35, 2.35, 2.25, 24, 1, true, -0.68, 1.36);
+      // Curved heroic Fresnel Hex Energy Shield arcing +/-53 deg in front of Vaelor (flankable from behind!)
+      const shieldGeo = new THREE.CylinderGeometry(2.15, 2.15, 2.30, 24, 1, true, -0.92, 1.84);
       barrierMat = createAegisBarrierMaterial(opts.team === 'enemy' ? 0xf43f5e : 0xfbbf24);
       barrierMesh = new THREE.Mesh(shieldGeo, barrierMat);
       barrierMesh.visible = false;
@@ -247,6 +252,9 @@ export class CombatSystem {
       abilityReleased: false,
       comboIndex: 0,
       comboResetTimer: 0,
+      meleeHitIds: new Set(),
+      meleeComboStep: 0,
+      meleeHitPlayed: false,
       dashTimer: 0,
       dashDir: new THREE.Vector3(0, 0, -1),
       dashHitIds: new Set(),
@@ -288,7 +296,7 @@ export class CombatSystem {
     let barrierMesh: THREE.Mesh | null = null;
     let barrierMat: THREE.ShaderMaterial | null = null;
     if (nextHeroId === 'templar') {
-      const shieldGeo = new THREE.CylinderGeometry(2.35, 2.35, 2.25, 24, 1, true, -0.68, 1.36);
+      const shieldGeo = new THREE.CylinderGeometry(2.15, 2.15, 2.30, 24, 1, true, -0.92, 1.84);
       barrierMat = createAegisBarrierMaterial(0xfbbf24);
       barrierMesh = new THREE.Mesh(shieldGeo, barrierMat);
       barrierMesh.visible = false;
@@ -299,6 +307,8 @@ export class CombatSystem {
     champ.heroId = nextHeroId;
     champ.config = cfg;
     champ.displayName = cfg.name;
+    champ.body.massKg = cfg.massKg;
+    champ.body.radius = cfg.capsuleRadius;
     champ.rig = rig;
     champ.weaponTrail = weaponTrail;
     champ.barrierMesh = barrierMesh;
@@ -309,6 +319,7 @@ export class CombatSystem {
     champ.maxShield = cfg.maxShield;
     champ.activeAbility = null;
     champ.shieldActive = false;
+    champ.meleeHitIds.clear();
     champ.cooldowns = { lmb: 0, rmb: 0, q: 0, f: 0, e: 0 };
     champ.ultCharge = Math.max(champ.ultCharge, 50);
 
@@ -431,6 +442,19 @@ export class CombatSystem {
     champ.lastCombatTime = timeSec;
     champ.cooldowns[slot] = this.zeroCooldownMode ? Math.min(def.cooldown, 0.35) : def.cooldown;
 
+    if (slot === 'lmb' && champ.heroId === 'templar') {
+      // Prepare multi-frame continuous swept blade hitbox & grounded forward step-in lunge
+      champ.meleeHitIds.clear();
+      champ.meleeHitPlayed = false;
+      champ.meleeComboStep = champ.comboIndex % 3;
+      if (champ.body.grounded) {
+        const lungeFwd = new THREE.Vector3(Math.sin(champ.yaw), 0, Math.cos(champ.yaw));
+        const lungeSpeed = champ.meleeComboStep === 2 ? 3.2 : 2.1;
+        champ.body.velocity.x += lungeFwd.x * lungeSpeed;
+        champ.body.velocity.z += lungeFwd.z * lungeSpeed;
+      }
+    }
+
     if (def.isUltimate) {
       champ.ultCharge = this.zeroCooldownMode ? 100 : 0;
       champ.pendingUltTarget.copy(aimPoint);
@@ -440,12 +464,12 @@ export class CombatSystem {
         const horiz = new THREE.Vector3(toTarget.x, 0, toTarget.z);
         const dist = Math.min(13.5, horiz.length());
         if (dist > 0.2) horiz.normalize().multiplyScalar(dist / 0.68);
-        champ.body.velocity.set(horiz.x, 11.4, horiz.z);
+        champ.body.velocity.set(horiz.x, 12.6, horiz.z);
         champ.body.grounded = false;
         this.audio.play3D('valiant_charge', champ.body.position, { gain: 0.9, pitchBias: 0.82 });
       } else {
         // Aetherweaver Supernova levitation & skyward gather!
-        champ.body.velocity.y = 4.2;
+        champ.body.velocity.y = 5.4;
         this.audio.play3D('supernova_cast', champ.body.position, { gain: 0.95 });
         this.vfx.particles.spawnBurst(
           champ.body.position.clone().add(new THREE.Vector3(0, 2.2, 0)),
@@ -552,14 +576,15 @@ export class CombatSystem {
           kind: projStyle,
           abilityName: def.name,
           origin: spawnOrigin,
-          velocity: aimDir.multiplyScalar(48),
+          velocity: aimDir.clone().multiplyScalar(48),
           radius: 0.24,
           damage: 280,
           splashRadius: 0,
-          knockback: 2.2,
+          knockback: 2.4,
           maxAge: 2.2,
         });
         this.audio.play3D('astral_bolt', spawnOrigin, { gain: 0.72, occluded });
+        if (champ.isPlayer) this.callbacks.onPlayerRecoil(0.011);
         this.vfx.particles.spawnBurst(spawnOrigin, 10, {
           speedMin: 1.0,
           speedMax: 4.0,
@@ -571,20 +596,29 @@ export class CombatSystem {
           colorEnd: [0.4, 0.2, 2.0],
         });
       } else if (slot === 'rmb') {
+        // Weighted volcanic ballistics (-5.2 m/s^2 gravity) with slight upward launch loft & caster recoil!
+        const launchVel = aimDir.clone().multiplyScalar(25.5);
+        launchVel.y += 1.45;
         this.spawnProjectile({
           owner: champ,
           kind: 'pyroclasm',
           abilityName: def.name,
           origin: spawnOrigin,
-          velocity: aimDir.multiplyScalar(25),
+          velocity: launchVel,
           radius: 0.56,
           damage: 640,
           splashRadius: 4.8,
-          knockback: 8.5,
-          maxAge: 3.2,
+          knockback: 8.8,
+          maxAge: 3.4,
         });
+        // Grounded opposite-direction physical casting recoil impulse
+        champ.body.velocity.x -= aimDir.x * 1.45;
+        champ.body.velocity.z -= aimDir.z * 1.45;
         this.vfx.spawnLightFlash(spawnOrigin, 0xff7b29, 18, 0.28);
-        if (champ.isPlayer) this.callbacks.onPlayerShake(0.12);
+        if (champ.isPlayer) {
+          this.callbacks.onPlayerShake(0.12);
+          this.callbacks.onPlayerRecoil(0.036);
+        }
       } else if (slot === 'q') {
         // Place Aether Singularity vortex cleanly on ground under crosshair (max 24m)
         const target = aimPoint.clone();
@@ -616,80 +650,62 @@ export class CombatSystem {
         this.vfx.spawnShockwave(zonePos, 0xa855f7, 0.5, 4.8, 0.42);
         this.audio.play3D('singularity_open', zonePos, { gain: 0.9, occluded });
       } else if (slot === 'e') {
-        // Cataclysmic Supernova Meteor!
+        // Cataclysmic Supernova Meteor (accelerating meteor ballistics + heavy caster recoil!)
         const meteorOrigin = champ.body.position.clone().add(new THREE.Vector3(0, 3.2, 0));
         const dirToTarget = aimPoint.clone().sub(meteorOrigin).normalize();
+        const meteorVel = dirToTarget.clone().multiplyScalar(32);
+        meteorVel.y += 1.6;
         this.spawnProjectile({
           owner: champ,
           kind: 'supernova',
           abilityName: def.name,
           origin: meteorOrigin,
-          velocity: dirToTarget.multiplyScalar(32),
+          velocity: meteorVel,
           radius: 1.05,
           damage: 1350,
           splashRadius: 8.2,
-          knockback: 14.0,
-          maxAge: 4.0,
+          knockback: 14.5,
+          maxAge: 4.2,
         });
-        if (champ.isPlayer) this.callbacks.onPlayerShake(0.24);
+        champ.body.velocity.x -= dirToTarget.x * 2.6;
+        champ.body.velocity.z -= dirToTarget.z * 2.6;
+        if (champ.isPlayer) {
+          this.callbacks.onPlayerShake(0.24);
+          this.callbacks.onPlayerRecoil(0.055);
+        }
       }
     } else {
       // SUNFORGED TEMPLAR RELEASES
       if (slot === 'lmb') {
-        const hitStep = champ.comboIndex % 3;
+        const hitStep = champ.meleeComboStep;
         champ.comboIndex = (champ.comboIndex + 1) % 3;
         champ.comboResetTimer = 1.65;
         this.audio.play3D('sword_cleave', champ.body.position, {
           gain: 0.85,
-          pitchBias: hitStep === 2 ? 0.84 : 1.0 + hitStep * 0.06,
+          pitchBias: hitStep === 2 ? 0.86 : 0.98 + hitStep * 0.05,
           occluded,
         });
-
-        // Wide frontal greatsword cleave hitbox (3.9m reach, 130° cone!)
-        const forward = new THREE.Vector3(Math.sin(champ.yaw), 0, Math.cos(champ.yaw));
-        const cleaveDamage = hitStep === 2 ? 440 : 340;
-        let hitAny = false;
-
-        for (const other of this.champions) {
-          if (!other.alive || other.team === champ.team) continue;
-          const delta = other.body.position.clone().sub(champ.body.position);
-          const dist = delta.length();
-          if (dist <= 4.0) {
-            const horiz = new THREE.Vector3(delta.x, 0, delta.z).normalize();
-            if (horiz.dot(forward) > 0.15 || dist < 1.3) {
-              this.applyDamage(champ, other, cleaveDamage, def.name, false, forward.clone().multiplyScalar(5.5), timeSec);
-              hitAny = true;
-            }
-          }
-        }
-        for (const dummy of this.dummies) {
-          const delta = dummy.pos.clone().sub(champ.body.position);
-          if (delta.length() <= 4.1) {
-            const horiz = new THREE.Vector3(delta.x, 0, delta.z).normalize();
-            if (horiz.dot(forward) > 0.15 || delta.length() < 1.3) {
-              this.damageDummy(champ, dummy, cleaveDamage, forward, timeSec);
-              hitAny = true;
-            }
-          }
+        if (champ.isPlayer) {
+          this.callbacks.onPlayerRecoil(hitStep === 2 ? 0.026 : 0.015);
         }
 
-        if (hitAny) {
-          this.audio.play3D('sword_hit', champ.body.position, { gain: 0.9 });
-          if (champ.isPlayer) {
-            this.callbacks.onPlayerShake(hitStep === 2 ? 0.16 : 0.08);
-            if (hitStep === 2) this.callbacks.onHitstop(0.032);
-          }
-        }
+        // Perform initial active blade sweep sample immediately (continued through active frames in stepFixed!)
+        const progress = champ.abilityElapsed / Math.max(0.01, def.castDuration);
+        this.stepSweptMeleeArc(champ, Math.max(0.24, progress), timeSec);
 
         // Every 3rd swing fires a blazing golden Radiant Crescent Wave!
         if (hitStep === 2) {
-          const waveOrigin = champ.body.position.clone().add(new THREE.Vector3(0, 1.35, 0)).addScaledVector(forward, 0.9);
+          const forward = new THREE.Vector3(Math.sin(champ.yaw), 0, Math.cos(champ.yaw));
+          const waveOrigin = champ.body.position
+            .clone()
+            .add(new THREE.Vector3(0, 1.35, 0))
+            .addScaledVector(forward, 0.9);
           this.spawnProjectile({
             owner: champ,
             kind: 'solar_wave',
             abilityName: 'Radiant Wave',
             origin: waveOrigin,
-            velocity: aimDir.multiplyScalar(32),
+            velocity: aimDir.clone().multiplyScalar(32),
             radius: 0.65,
             damage: 380,
             splashRadius: 2.2,
@@ -734,9 +750,10 @@ export class CombatSystem {
         this.audio.play3D('consecrate_slam', groundPos, { gain: 0.95, occluded });
         if (champ.isPlayer) this.callbacks.onPlayerShake(0.16);
       } else if (slot === 'e') {
-        // Solar Judgment Ultimate Impact!
+        // Solar Judgment Ultimate Impact with Stone-Pillar LOS Blast Cover!
         const impactPos = champ.body.position.clone();
         impactPos.y = this.physics.sampleGroundHeight(impactPos.x, impactPos.z, impactPos.y + 3);
+        const blastOrigin = impactPos.clone().add(new THREE.Vector3(0, 0.5, 0));
         this.vfx.spawnSpellImpactExplosion(impactPos, 'solar');
         this.audio.play3D('solar_judgment', impactPos, { gain: 1.0, occluded });
         champ.shield = Math.min(champ.maxShield + 900, champ.shield + 900);
@@ -744,22 +761,24 @@ export class CombatSystem {
         const blastRadius = 7.8;
         for (const other of this.champions) {
           if (!other.alive || other.team === champ.team) continue;
+          const victimChest = other.body.position.clone().add(new THREE.Vector3(0, 1.05, 0));
           const dist = other.body.position.distanceTo(impactPos);
-          if (dist <= blastRadius) {
+          if (dist <= blastRadius && (dist < 1.35 || this.physics.hasLineOfSight(blastOrigin, victimChest))) {
             const falloff = 1 - (dist / blastRadius) * 0.45;
             const push = other.body.position.clone().sub(impactPos);
             push.y = 0;
             if (push.lengthSq() < 0.01) push.set(1, 0, 0);
-            push.normalize().multiplyScalar(12.5);
-            push.y = 7.5;
+            push.normalize().multiplyScalar(12.8);
+            push.y = 7.8;
             this.applyDamage(champ, other, Math.round(1250 * falloff), def.name, true, push, timeSec);
           }
         }
         for (const dummy of this.dummies) {
+          const dummyChest = dummy.pos.clone().add(new THREE.Vector3(0, 1.05, 0));
           const dist = dummy.pos.distanceTo(impactPos);
-          if (dist <= blastRadius) {
+          if (dist <= blastRadius && (dist < 1.35 || this.physics.hasLineOfSight(blastOrigin, dummyChest))) {
             const push = dummy.pos.clone().sub(impactPos).normalize();
-            this.damageDummy(champ, dummy, 1250, push, timeSec);
+            this.damageDummy(champ, dummy, 1250, push, timeSec, true);
           }
         }
         if (champ.isPlayer) {
@@ -854,15 +873,15 @@ export class CombatSystem {
         c.hp = Math.min(c.maxHp, c.hp + 195 * dt);
       }
 
-      // Templar Aegis Barrier positioning & shield pool recharge
+      // Templar Aegis Barrier positioning (hugs raised shield heroically) & shield pool recharge
       if (c.barrierMesh && c.barrierMat) {
         if (c.shieldActive && c.shield > 10 && !c.activeAbility) {
           c.barrierMesh.visible = true;
           const forward = new THREE.Vector3(Math.sin(c.yaw), 0, Math.cos(c.yaw));
           c.barrierMesh.position
             .copy(c.body.position)
-            .add(new THREE.Vector3(0, 1.28, 0))
-            .addScaledVector(forward, 1.35);
+            .add(new THREE.Vector3(0, 1.22, 0))
+            .addScaledVector(forward, 0.15);
           c.barrierMesh.rotation.y = c.yaw;
           c.barrierMat.uniforms.uTime.value = timeSec;
           c.barrierMat.uniforms.uOpacity.value = 0.55 + 0.4 * (c.shield / Math.max(1, c.maxShield));
@@ -914,7 +933,7 @@ export class CombatSystem {
         }
       }
 
-      // Advance active ability cast timeline
+      // Advance active ability cast timeline + continuous multi-frame swept blade hitboxes!
       if (c.activeAbility) {
         const def = c.config.abilities[c.activeAbility];
         c.abilityElapsed += dt;
@@ -923,6 +942,13 @@ export class CombatSystem {
           const aimPt = aimPointsByChamp.get(c.id) ?? c.pendingUltTarget;
           this.executeAbilityRelease(c, c.activeAbility, aimPt, timeSec, listenerPos);
         }
+        // Continuous blade-swept melee active frames for Dawnbreaker Cleave
+        if (c.heroId === 'templar' && c.activeAbility === 'lmb' && c.abilityReleased) {
+          const progress = c.abilityElapsed / Math.max(0.01, def.castDuration);
+          if (progress >= 0.22 && progress <= 0.64) {
+            this.stepSweptMeleeArc(c, progress, timeSec);
+          }
+        }
         if (c.abilityElapsed >= def.castDuration) {
           c.activeAbility = null;
           c.abilityElapsed = 0;
@@ -930,16 +956,18 @@ export class CombatSystem {
         }
       }
 
-      // Stone footsteps on citadel flagstones
+      // Hero-specific Foley footsteps on Citadel flagstones (heavy plate vs leather boots)
       const horizSpeed = Math.hypot(c.body.velocity.x, c.body.velocity.z);
-      if (c.body.grounded && horizSpeed > 1.8) {
+      if (c.body.grounded && horizSpeed > 1.65) {
         c.footstepDistAccum += horizSpeed * dt;
-        if (c.footstepDistAccum >= 2.25) {
+        const strideLength = c.heroId === 'templar' ? 2.35 : 2.05;
+        if (c.footstepDistAccum >= strideLength) {
           c.footstepDistAccum = 0;
           const occ = !this.physics.hasLineOfSight(listenerPos, c.body.position);
-          this.audio.play3D('footstep_stone', c.body.position, {
-            gain: c.isPlayer ? 0.32 : 0.24,
-            pitchBias: c.heroId === 'templar' ? 0.85 : 1.12,
+          const stepSound = c.heroId === 'templar' ? 'step_plate' : 'step_boot';
+          const speedGain = THREE.MathUtils.clamp(horizSpeed / c.config.moveSpeed, 0.55, 1.15);
+          this.audio.play3D(stepSound, c.body.position, {
+            gain: (c.isPlayer ? 0.36 : 0.28) * speedGain,
             occluded: occ,
           });
         }
@@ -1020,13 +1048,217 @@ export class CombatSystem {
     }
   }
 
+  /**
+   * Continuous swept 3D blade-arc melee hit resolution across Dawnbreaker's active swing frames.
+   * Respects stone-pillar line-of-sight occlusion and clashes with sparks against enemy Aegis shields!
+   */
+  private stepSweptMeleeArc(champ: ChampionEntity, progress: number, timeSec: number): void {
+    const hitStep = champ.meleeComboStep;
+    const cleaveDamage = hitStep === 2 ? 440 : 340;
+    const defName = champ.config.abilities.lmb.name;
+
+    const forward = new THREE.Vector3(Math.sin(champ.yaw), 0, Math.cos(champ.yaw));
+    const attackerChest = champ.body.position.clone().add(new THREE.Vector3(0, 1.25, 0));
+
+    // Swept horizontal blade arc angle synced to current swing progress (alternating L->R, R->L, wide finisher)
+    const arcT = THREE.MathUtils.clamp((progress - 0.22) / 0.40, 0, 1);
+    const sweepSign = hitStep === 1 ? -1 : 1;
+    const sweepAngle = champ.yaw + sweepSign * THREE.MathUtils.lerp(-1.08, 1.08, arcT);
+    const sweepTip = attackerChest
+      .clone()
+      .add(new THREE.Vector3(Math.sin(sweepAngle) * 3.75, hitStep === 2 ? -0.1 : 0.05, Math.cos(sweepAngle) * 3.75));
+
+    // Also sample live animated 3D sword grip-to-tip segment for tight visual parity
+    const liveGrip = new THREE.Vector3();
+    const liveTip = new THREE.Vector3();
+    champ.rig.weaponGripPoint.getWorldPosition(liveGrip);
+    champ.rig.weaponTipPoint.getWorldPosition(liveTip);
+    // Extend live blade slightly along blade axis to include glowing solar edge
+    const bladeAxis = liveTip.clone().sub(liveGrip);
+    if (bladeAxis.lengthSq() > 0.04) {
+      liveTip.addScaledVector(bladeAxis.normalize(), 0.55);
+    }
+
+    let hitAnyNew = false;
+
+    for (const other of this.champions) {
+      if (!other.alive || other.team === champ.team || champ.meleeHitIds.has(other.id)) continue;
+      const victimChest = other.body.position.clone().add(new THREE.Vector3(0, other.config.height * 0.55, 0));
+      const horizDist = Math.hypot(other.body.position.x - champ.body.position.x, other.body.position.z - champ.body.position.z);
+      if (horizDist > 4.15) continue;
+
+      const dSweep = closestPointOnSegment(victimChest, attackerChest, sweepTip).distanceTo(victimChest);
+      const dLive = closestPointOnSegment(victimChest, liveGrip, liveTip).distanceTo(victimChest);
+      const hitThreshold = other.config.capsuleRadius + 0.72;
+      if (Math.min(dSweep, dLive) > hitThreshold) continue;
+
+      // Stone pillar & wall occlusion check: swords cannot cleave straight through solid Citadel columns!
+      if (horizDist > 1.1 && !this.physics.hasLineOfSight(attackerChest, victimChest)) continue;
+
+      champ.meleeHitIds.add(other.id);
+
+      // Check directional enemy Aegis Shield clash (flanking behind them still lands full melee damage!)
+      if (other.shieldActive && other.shield > 10 && other.barrierMat) {
+        const otherFwd = new THREE.Vector3(Math.sin(other.yaw), 0, Math.cos(other.yaw));
+        const toAttacker = attackerChest.clone().sub(victimChest);
+        toAttacker.y = 0;
+        if (toAttacker.lengthSq() > 0.001 && toAttacker.normalize().dot(otherFwd) > 0.37) {
+          const clashPos = victimChest.clone().addScaledVector(otherFwd, 1.35);
+          this.absorbAegisShieldHit(champ, other, clashPos, cleaveDamage, timeSec);
+          // Physical steel-on-shield recoil nudges attacker slightly back
+          champ.body.velocity.x -= forward.x * 3.4;
+          champ.body.velocity.z -= forward.z * 3.4;
+          if (champ.isPlayer) this.callbacks.onPlayerShake(0.14);
+          continue;
+        }
+      }
+
+      const knockDir = victimChest.clone().sub(attackerChest);
+      knockDir.y = 0;
+      if (knockDir.lengthSq() < 0.01) knockDir.copy(forward);
+      knockDir.normalize().multiplyScalar(hitStep === 2 ? 7.2 : 5.2);
+      knockDir.y = hitStep === 2 ? 2.4 : 1.0;
+
+      this.applyDamage(champ, other, cleaveDamage, defName, hitStep === 2, knockDir, timeSec);
+      hitAnyNew = true;
+    }
+
+    for (const dummy of this.dummies) {
+      if (champ.meleeHitIds.has(dummy.id)) continue;
+      const dummyChest = dummy.pos.clone().add(new THREE.Vector3(0, 1.05, 0));
+      const horizDist = Math.hypot(dummy.pos.x - champ.body.position.x, dummy.pos.z - champ.body.position.z);
+      if (horizDist > 4.2) continue;
+
+      const dSweep = closestPointOnSegment(dummyChest, attackerChest, sweepTip).distanceTo(dummyChest);
+      const dLive = closestPointOnSegment(dummyChest, liveGrip, liveTip).distanceTo(dummyChest);
+      if (Math.min(dSweep, dLive) > 1.15) continue;
+      if (horizDist > 1.1 && !this.physics.hasLineOfSight(attackerChest, dummyChest)) continue;
+
+      champ.meleeHitIds.add(dummy.id);
+      this.damageDummy(champ, dummy, cleaveDamage, forward, timeSec, hitStep === 2);
+      hitAnyNew = true;
+    }
+
+    if (hitAnyNew) {
+      if (!champ.meleeHitPlayed) {
+        champ.meleeHitPlayed = true;
+        this.audio.play3D('sword_hit', champ.body.position, { gain: 0.92 });
+        if (champ.isPlayer) {
+          this.callbacks.onPlayerShake(hitStep === 2 ? 0.16 : 0.09);
+          if (hitStep === 2) this.callbacks.onHitstop(0.032);
+        }
+      }
+    }
+  }
+
+  /**
+   * True directional frontal-arc curved Aegis Shield intersection test (flankable from behind!).
+   */
+  private isProjectileBlockedByAegis(defender: ChampionEntity, p: ActiveProjectile): boolean {
+    if (!defender.alive || !defender.shieldActive || !defender.barrierMesh || !defender.barrierMat) return false;
+    if (defender.shield <= 0) return false;
+
+    const shieldForwardX = Math.sin(defender.yaw);
+    const shieldForwardZ = Math.cos(defender.yaw);
+
+    // 1. Incoming direction check: must travel INTO front face of barrier (shots from behind pass straight through!)
+    const vLen = Math.hypot(p.vel.x, p.vel.y, p.vel.z);
+    if (vLen < 0.001) return false;
+    const incomingDot = (p.vel.x * shieldForwardX + p.vel.z * shieldForwardZ) / vLen;
+    if (incomingDot > -0.15) return false;
+
+    // 2. Vertical shield height band check
+    if (p.pos.y < defender.body.position.y - 0.15 || p.pos.y > defender.body.position.y + 2.48 + p.radius) {
+      return false;
+    }
+
+    // 3. Curved frontal arc (+/-62 deg) & radial shell intersection around the visual barrier cylinder (R = 2.15m)
+    const axisX = defender.barrierMesh.position.x;
+    const axisZ = defender.barrierMesh.position.z;
+    const toCurX = p.pos.x - axisX;
+    const toCurZ = p.pos.z - axisZ;
+    const rCur = Math.hypot(toCurX, toCurZ);
+    const rPrev = Math.hypot(p.prevPos.x - axisX, p.prevPos.z - axisZ);
+
+    const shellMin = 1.55 - p.radius;
+    const shellMax = 2.32 + p.radius;
+    const crossesShell = Math.min(rPrev, rCur) <= shellMax && Math.max(rPrev, rCur) >= shellMin;
+    if (!crossesShell) return false;
+
+    const cosBearing = (toCurX * shieldForwardX + toCurZ * shieldForwardZ) / Math.max(0.001, rCur);
+    return cosBearing >= 0.469; // cos(62 deg)
+  }
+
+  private absorbAegisShieldHit(
+    attacker: ChampionEntity | null,
+    defender: ChampionEntity,
+    hitPos: THREE.Vector3,
+    damage: number,
+    timeSec: number
+  ): void {
+    if (defender.barrierMat) {
+      const hits = defender.barrierMat.uniforms.uHitPoints.value as THREE.Vector4[];
+      hits[defender.barrierHitCursor].set(hitPos.x, hitPos.y, hitPos.z, timeSec);
+      defender.barrierHitCursor = (defender.barrierHitCursor + 1) % 4;
+    }
+
+    const shieldNormal = new THREE.Vector3(Math.sin(defender.yaw), 0.22, Math.cos(defender.yaw)).normalize();
+    defender.shield = Math.max(0, defender.shield - damage);
+    defender.shieldRegenDelay = 2.2;
+
+    if (defender.shield <= 0) {
+      // Dramatic Aegis Shield Break!
+      defender.shieldActive = false;
+      defender.shieldRegenDelay = 4.2;
+      if (defender.barrierMesh) defender.barrierMesh.visible = false;
+      this.audio.play3D('shield_break', hitPos, { gain: 1.0 });
+      this.vfx.spawnShockwave(hitPos, 0xfbbf24, 0.35, 3.8, 0.42);
+      this.vfx.particles.spawnBurst(hitPos, 48, {
+        speedMin: 3.0,
+        speedMax: 9.5,
+        sizeMin: 0.14,
+        sizeMax: 0.36,
+        lifeMin: 0.32,
+        lifeMax: 0.72,
+        upBias: 0.4,
+        colorStart: [5.5, 4.2, 1.4],
+        colorEnd: [2.4, 0.7, 0.1],
+      });
+      defender.springs.triggerHitFlinch(0, -1, 1.55);
+      if (defender.isPlayer) this.callbacks.onPlayerShake(0.28);
+    } else {
+      this.audio.play3D('shield_block', hitPos, { gain: 0.92 });
+      this.vfx.spawnSpellImpactExplosion(hitPos, 'shield');
+      // Reflected sparks spraying off the angled shield normal!
+      for (let s = 0; s < 10; s++) {
+        this.vfx.particles.spawn({
+          pos: hitPos.clone(),
+          vel: shieldNormal
+            .clone()
+            .multiplyScalar(3.5 + Math.random() * 4.5)
+            .add(new THREE.Vector3((Math.random() - 0.5) * 4.5, Math.random() * 2.5, (Math.random() - 0.5) * 4.5)),
+          size: 0.16,
+          life: 0.28,
+          colorStart: [5.2, 4.0, 1.2],
+          colorEnd: [2.0, 0.6, 0.1],
+        });
+      }
+    }
+
+    if (attacker?.isPlayer) this.callbacks.onPlayerHitConfirm('shield');
+    this.spawnFloatingNumber(hitPos, damage, false, false, true);
+  }
+
   private stepProjectiles(dt: number, timeSec: number, listenerPos: THREE.Vector3): void {
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
       const p = this.projectiles[i];
       p.age += dt;
       p.prevPos.copy(p.pos);
+      // Realistic ballistic arcs for heavy elemental projectiles
       if (p.kind === 'pyroclasm') {
-        p.vel.y -= 2.2 * dt; // Subtle weighty volcanic arc
+        p.vel.y -= 5.2 * dt; // Weighted parabolic volcanic arc
+      } else if (p.kind === 'supernova') {
+        p.vel.y -= 6.5 * dt; // Accelerating falling meteor arc
       }
       p.pos.addScaledVector(p.vel, dt);
       p.mesh.position.copy(p.pos);
@@ -1053,26 +1285,13 @@ export class CombatSystem {
       }
 
       let exploded = false;
-      const owner = this.champions.find((c) => c.id === p.ownerId);
+      const owner = this.champions.find((c) => c.id === p.ownerId) ?? null;
 
-      // A. Check Templar Fresnel Aegis Barrier Interception FIRST!
+      // A. Check True Directional Frontal-Arc Templar Aegis Barrier Interception FIRST!
       for (const c of this.champions) {
-        if (!c.alive || c.team === p.team || !c.shieldActive || !c.barrierMesh || !c.barrierMat) continue;
-        const shieldCenter = c.barrierMesh.position;
-        if (p.pos.distanceTo(shieldCenter) < 2.2 + p.radius) {
-          // Record exact hit coordinate into barrier shader's 4-slot impact ripple ring buffer!
-          const hits = c.barrierMat.uniforms.uHitPoints.value as THREE.Vector4[];
-          hits[c.barrierHitCursor].set(p.pos.x, p.pos.y, p.pos.z, timeSec);
-          c.barrierHitCursor = (c.barrierHitCursor + 1) % 4;
-          c.shield = Math.max(0, c.shield - p.damage);
-          if (c.shield <= 0) {
-            c.shieldActive = false;
-            c.shieldRegenDelay = 3.5;
-          }
-          this.vfx.spawnSpellImpactExplosion(p.pos, 'shield');
-          this.audio.play3D('shield_block', p.pos, { gain: 0.9 });
-          if (owner?.isPlayer) this.callbacks.onPlayerHitConfirm('shield');
-          this.spawnFloatingNumber(p.pos, p.damage, false, false, true);
+        if (c.team === p.team) continue;
+        if (this.isProjectileBlockedByAegis(c, p)) {
+          this.absorbAegisShieldHit(owner, c, p.pos, p.damage, timeSec);
           exploded = true;
           break;
         }
@@ -1089,7 +1308,7 @@ export class CombatSystem {
           if (dist <= c.config.capsuleRadius + p.radius + 0.15) {
             const isHeadshot = closest.y > c.body.position.y + c.config.height * 0.74 && p.splashRadius === 0;
             if (p.splashRadius > 0) {
-              this.detonateSplash(owner ?? null, p, p.pos, timeSec, listenerPos);
+              this.detonateSplash(owner, p, p.pos, timeSec, listenerPos);
             } else if (owner) {
               const dmg = isHeadshot ? Math.round(p.damage * 1.45) : p.damage;
               const knock = p.vel.clone().normalize().multiplyScalar(p.knockback);
@@ -1110,7 +1329,7 @@ export class CombatSystem {
           const closest = closestPointOnSegment(p.pos, capBot, capTop);
           if (closest.distanceTo(p.pos) <= 0.48 + p.radius) {
             if (p.splashRadius > 0) {
-              this.detonateSplash(owner ?? null, p, p.pos, timeSec, listenerPos);
+              this.detonateSplash(owner, p, p.pos, timeSec, listenerPos);
             } else if (owner) {
               const isHead = closest.y > d.pos.y + 1.4;
               this.damageDummy(owner, d, isHead ? Math.round(p.damage * 1.45) : p.damage, p.vel.clone().normalize(), timeSec, isHead);
@@ -1126,7 +1345,7 @@ export class CombatSystem {
       if (!exploded) {
         if (this.physics.sweepWorldSegment(p.prevPos, p.pos, this.tmpVecA, this.tmpNormal)) {
           if (p.splashRadius > 0) {
-            this.detonateSplash(owner ?? null, p, this.tmpVecA, timeSec, listenerPos);
+            this.detonateSplash(owner, p, this.tmpVecA, timeSec, listenerPos);
           } else {
             this.vfx.spawnSpellImpactExplosion(this.tmpVecA, p.kind === 'enemy_astral' ? 'enemy' : 'astral');
             this.audio.play3D('astral_bolt', this.tmpVecA, { gain: 0.38, pitchBias: 1.35 });
@@ -1176,22 +1395,25 @@ export class CombatSystem {
     }
 
     if (!owner) return;
+    // Lift blast LOS probe slightly off floor so bevels/stairs don't falsely block open blasts, while stone columns DO!
+    const blastOrigin = hitPos.clone().add(new THREE.Vector3(0, 0.42, 0));
+
     for (const c of this.champions) {
       if (!c.alive || c.team === p.team) continue;
-      const center = c.body.position.clone().add(new THREE.Vector3(0, 1.0, 0));
+      const center = c.body.position.clone().add(new THREE.Vector3(0, 1.05, 0));
       const dist = center.distanceTo(hitPos);
-      if (dist <= p.splashRadius) {
+      if (dist <= p.splashRadius && (dist < 1.35 || this.physics.hasLineOfSight(blastOrigin, center))) {
         const falloff = 1 - (dist / p.splashRadius) * 0.42;
         const push = center.sub(hitPos);
-        push.y = Math.max(0.3, push.y);
+        push.y = Math.max(0.35, push.y);
         push.normalize().multiplyScalar(p.knockback * falloff);
         this.applyDamage(owner, c, Math.round(p.damage * falloff), p.abilityName, p.kind === 'supernova', push, timeSec);
       }
     }
     for (const d of this.dummies) {
-      const center = d.pos.clone().add(new THREE.Vector3(0, 1.0, 0));
+      const center = d.pos.clone().add(new THREE.Vector3(0, 1.05, 0));
       const dist = center.distanceTo(hitPos);
-      if (dist <= p.splashRadius) {
+      if (dist <= p.splashRadius && (dist < 1.35 || this.physics.hasLineOfSight(blastOrigin, center))) {
         const falloff = 1 - (dist / p.splashRadius) * 0.35;
         this.damageDummy(owner, d, Math.round(p.damage * falloff), center.sub(hitPos).normalize(), timeSec, p.kind === 'supernova');
       }
@@ -1205,7 +1427,7 @@ export class CombatSystem {
       z.tickTimer -= dt;
       const owner = this.champions.find((c) => c.id === z.ownerId) ?? null;
 
-      // Singularity continuous inward gravity pull!
+      // Singularity continuous inward gravity pull scaled by victim's physical mass!
       if (z.kind === 'singularity') {
         for (const c of this.champions) {
           if (!c.alive || c.team === z.team) continue;
@@ -1214,8 +1436,9 @@ export class CombatSystem {
           const dist = toCenter.length();
           if (dist < z.radius && dist > 0.65) {
             toCenter.normalize();
-            c.body.velocity.x += toCenter.x * 16 * dt;
-            c.body.velocity.z += toCenter.z * 16 * dt;
+            const massScale = c.config.knockbackResist * (80 / Math.max(40, c.config.massKg));
+            c.body.velocity.x += toCenter.x * 16.5 * massScale * dt;
+            c.body.velocity.z += toCenter.z * 16.5 * massScale * dt;
           }
         }
       }
@@ -1284,13 +1507,19 @@ export class CombatSystem {
     attacker.ultCharge = Math.min(100, attacker.ultCharge + amount * 0.016);
     victim.ultCharge = Math.min(100, victim.ultCharge + amount * 0.005);
 
-    // Apply physical knockback impulse
-    victim.body.velocity.add(knockbackWorld);
-    if (knockbackWorld.y > 1.5) victim.body.grounded = false;
+    // Apply mass-weighted physical knockback impulse (heavy armored Vaelor resists much more than agile Lyra!)
+    const massScale = victim.config.knockbackResist * (80 / Math.max(40, victim.config.massKg));
+    const scaledKnock = new THREE.Vector3(
+      knockbackWorld.x * massScale,
+      knockbackWorld.y * Math.sqrt(massScale),
+      knockbackWorld.z * massScale
+    );
+    victim.body.velocity.add(scaledKnock);
+    if (scaledKnock.y > 1.6) victim.body.grounded = false;
 
     // Trigger directional spine hit-flinch spring in victim's local frame!
     const invQ = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), -victim.yaw);
-    const localHit = knockbackWorld.clone().applyQuaternion(invQ);
+    const localHit = scaledKnock.clone().applyQuaternion(invQ);
     if (localHit.lengthSq() < 0.01) localHit.set(0, 0, -1);
     localHit.normalize();
     victim.springs.triggerHitFlinch(localHit.x, localHit.z, isCrit ? 1.45 : 0.9);
@@ -1334,7 +1563,7 @@ export class CombatSystem {
       }
     } else if (attacker.isPlayer) {
       this.callbacks.onPlayerHitConfirm(isCrit ? 'crit' : 'normal');
-      this.audio.playUI('hit_confirm', isCrit ? 0.55 : 0.4, isCrit ? 1.28 : 1.0);
+      this.audio.playUI(isCrit ? 'crit_confirm' : 'hit_confirm', isCrit ? 0.56 : 0.42);
     }
   }
 
@@ -1363,7 +1592,7 @@ export class CombatSystem {
     );
     if (attacker.isPlayer) {
       this.callbacks.onPlayerHitConfirm(isCrit ? 'crit' : 'normal');
-      this.audio.playUI('hit_confirm', isCrit ? 0.55 : 0.42, isCrit ? 1.25 : 1.0);
+      this.audio.playUI(isCrit ? 'crit_confirm' : 'hit_confirm', isCrit ? 0.56 : 0.44);
     }
   }
 
