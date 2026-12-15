@@ -3,3 +3,5 @@ dist/
 audit_artifacts/
 .DS_Store
 *.log
+
+audit_artifacts*/

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import './styles/hud.css';
 import { SpatialSoundEngine } from './audio/soundEngine';
+import { preloadHeroModels } from './characters/heroRig';
 import { InputManager } from './engine/input';
 import { createAAARenderer } from './engine/renderer';
 import { AIDirector } from './gameplay/aiDirector';
@@ -37,17 +38,18 @@ async function bootAethergard(): Promise<void> {
   const gfx = createAAARenderer(canvas);
   window.__AAA_RENDERER__ = gfx.renderer;
 
-  // 2. Forge Procedural PBR Texture Stacks (SRGB Albedo/Emissive + Linear Normal/ORM)
+  // 2. Load 1K Hand-Painted PBR Texture Stacks + All 10 Sculpted Rigged Hero/Weapon GLBs in parallel!
   const materials = createPBRMaterialPack(gfx.renderer);
-
-  // 3. Build Sunlit High-Fantasy Citadel Arena + BVH Collision Mesh
   const arena = buildCitadelArena(materials);
   gfx.scene.add(arena.group);
 
-  // 4. Initialize 60 Hz Rapier3D Physics World
-  const physics = await PhysicsWorld.create(arena.boxColliders, arena.collisionMesh);
+  // 3. Initialize 60 Hz Rapier3D Physics World + Preload Sculpted GLB Assets concurrently!
+  const [physics] = await Promise.all([
+    PhysicsWorld.create(arena.boxColliders, arena.collisionMesh),
+    preloadHeroModels(gfx.renderer),
+  ]);
 
-  // 5. Initialize GPU Soft Particles, Volumetric VFX Manager & 3D HRTF Audio Engine
+  // 4. Initialize GPU Soft Particles, Volumetric VFX Manager & 3D HRTF Audio Engine
   const vfx = new VFXManager(gfx.scene, arena.brazierPositions);
   const audio = new SpatialSoundEngine();
   const otsCam = new OTSCameraRig();

@@ -257,6 +257,11 @@ export function createAegisBarrierMaterial(colorHex: number): THREE.ShaderMateri
         float hex = hexGrid(vUv * vec2(14.0, 9.0));
         float scan = smoothstep(0.92, 1.0, sin(vUv.y * 12.0 - uTime * 4.5));
 
+        // Crackling golden electric lightning veins across shield barrier!
+        float boltWaveA = sin(vUv.y * 16.0 + uTime * 9.0 + sin(vUv.x * 22.0 - uTime * 6.0) * 1.4);
+        float boltWaveB = sin(vUv.x * 18.0 - uTime * 7.5 + cos(vUv.y * 19.0 + uTime * 8.0) * 1.3);
+        float crackle = pow(1.0 - min(abs(boltWaveA), abs(boltWaveB)), 16.0) * (0.45 + 0.55 * sin(uTime * 19.0 + vUv.x * 11.0));
+
         // Dynamic impact ripples at exact hit world coordinates!
         float rippleSum = 0.0;
         for (int i = 0; i < 4; i++) {
@@ -270,11 +275,11 @@ export function createAegisBarrierMaterial(colorHex: number): THREE.ShaderMateri
           }
         }
 
-        float alpha = (0.14 + fresnel * 0.65 + rimGlow * 0.8 + hex * 0.34 + scan * 0.22 + rippleSum * 0.85) * uOpacity;
-        vec3 col = uColor * (1.35 + fresnel * 1.6 + rimGlow * 2.4 + hex * 0.8 + rippleSum * 3.5);
-        col += vec3(1.0, 0.96, 0.85) * (rimGlow * 0.9 + rippleSum * 1.6);
+        float alpha = (0.14 + fresnel * 0.65 + rimGlow * 0.82 + hex * 0.36 + scan * 0.20 + crackle * 0.65 + rippleSum * 0.85) * uOpacity;
+        vec3 col = uColor * (1.40 + fresnel * 1.7 + rimGlow * 2.5 + hex * 0.85 + crackle * 2.8 + rippleSum * 3.5);
+        col += vec3(1.0, 0.97, 0.86) * (rimGlow * 0.95 + crackle * 1.45 + rippleSum * 1.6);
 
-        gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.95));
+        gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.96));
       }
     `,
   });

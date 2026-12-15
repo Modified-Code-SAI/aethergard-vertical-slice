@@ -197,31 +197,32 @@ export class HeroAnimationEngine {
     this.targetEuler[BONE.HEAD].set(-aimPitchClamped * 0.28 - breath * 0.014, 0, 0);
 
     // =========================================================================
-    // LAYER 3: HEROIC DEFAULT COMBAT ARM STANCES (WEAPON READY + GAIT SWING)
+    // LAYER 3: HEROIC DEFAULT COMBAT ARM STANCES (CALIBRATED FOR ~19° A-POSE BIND!)
+    // Negative Z on Left / Positive Z on Right brings arms cleanly inward from A-pose.
     // =========================================================================
-    const armSwing = sinL * 0.46 * moveW;
+    const armSwing = sinL * 0.42 * moveW;
     if (isTemplar) {
-      // Sunforged Templar: Left buckler braced forward-outward, Right Dawnbreaker Runeblade held diagonally ready!
-      this.targetEuler[BONE.CLAVICLE_L].set(0, 0, 0.06 + breath * 0.02);
-      this.targetEuler[BONE.UPPERARM_L].set(-0.42 + armSwing * 0.55, 0.18, 0.28);
-      this.targetEuler[BONE.LOWERARM_L].set(-0.88, 0.28, 0);
-      this.targetEuler[BONE.HAND_L].set(0, 0, 0.15);
+      // Sunforged Templar: Left Aegis Shield braced forward-outward, Right Dawnbreaker Runeblade held diagonally ready!
+      this.targetEuler[BONE.CLAVICLE_L].set(0, 0, 0.02 + breath * 0.015);
+      this.targetEuler[BONE.UPPERARM_L].set(-0.38 + armSwing * 0.48, 0.14, -0.14);
+      this.targetEuler[BONE.LOWERARM_L].set(-0.76, 0.22, -0.06);
+      this.targetEuler[BONE.HAND_L].set(0, 0, 0.08);
 
-      this.targetEuler[BONE.CLAVICLE_R].set(0, 0, -0.06 - breath * 0.02);
-      this.targetEuler[BONE.UPPERARM_R].set(-0.34 - armSwing * 0.45, -0.16, -0.32);
-      this.targetEuler[BONE.LOWERARM_R].set(-0.62, -0.12, 0);
-      this.targetEuler[BONE.HAND_R].set(0.18, 0, -0.12);
+      this.targetEuler[BONE.CLAVICLE_R].set(0, 0, -0.02 - breath * 0.015);
+      this.targetEuler[BONE.UPPERARM_R].set(-0.30 - armSwing * 0.42, -0.14, 0.12);
+      this.targetEuler[BONE.LOWERARM_R].set(-0.56, -0.10, 0.05);
+      this.targetEuler[BONE.HAND_R].set(0.14, 0, -0.08);
     } else {
-      // Aetherweaver: Left arcane-sigil palm poised for instant spell weaving, Right Astral Spire Staff held upright-angled!
-      this.targetEuler[BONE.CLAVICLE_L].set(0, 0, 0.05 + breath * 0.02);
-      this.targetEuler[BONE.UPPERARM_L].set(-0.48 + armSwing * 0.55, 0.16, 0.24);
-      this.targetEuler[BONE.LOWERARM_L].set(-0.85, 0.22, 0.12);
-      this.targetEuler[BONE.HAND_L].set(-0.22, 0, 0.18);
+      // Aetherweaver: Left arcane-sigil palm poised for instant spell weaving, Right Astral Spire Staff held upright!
+      this.targetEuler[BONE.CLAVICLE_L].set(0, 0, 0.02 + breath * 0.015);
+      this.targetEuler[BONE.UPPERARM_L].set(-0.42 + armSwing * 0.46, 0.12, -0.16);
+      this.targetEuler[BONE.LOWERARM_L].set(-0.74, 0.18, -0.04);
+      this.targetEuler[BONE.HAND_L].set(-0.18, 0, 0.12);
 
-      this.targetEuler[BONE.CLAVICLE_R].set(0, 0, -0.05 - breath * 0.02);
-      this.targetEuler[BONE.UPPERARM_R].set(-0.46 - armSwing * 0.35, -0.14, -0.22);
-      this.targetEuler[BONE.LOWERARM_R].set(-0.78, -0.15, -0.08);
-      this.targetEuler[BONE.HAND_R].set(0.12, 0, -0.08);
+      this.targetEuler[BONE.CLAVICLE_R].set(0, 0, -0.02 - breath * 0.015);
+      this.targetEuler[BONE.UPPERARM_R].set(-0.40 - armSwing * 0.34, -0.12, 0.16);
+      this.targetEuler[BONE.LOWERARM_R].set(-0.68, -0.12, 0.04);
+      this.targetEuler[BONE.HAND_R].set(0.08, 0, -0.04);
     }
 
     // =========================================================================
@@ -229,25 +230,24 @@ export class HeroAnimationEngine {
     // =========================================================================
     if (this.shieldBlend > 0.01 && isTemplar) {
       const sb = this.shieldBlend;
-      this.targetEuler[BONE.SPINE_2].y = lerp(this.targetEuler[BONE.SPINE_2].y, -0.26, sb);
-      this.targetEuler[BONE.SPINE_3].y = lerp(this.targetEuler[BONE.SPINE_3].y, -0.22, sb);
+      this.targetEuler[BONE.SPINE_2].y = lerp(this.targetEuler[BONE.SPINE_2].y, -0.24, sb);
+      this.targetEuler[BONE.SPINE_3].y = lerp(this.targetEuler[BONE.SPINE_3].y, -0.20, sb);
       this.targetEuler[BONE.UPPERARM_L].set(
-        lerp(this.targetEuler[BONE.UPPERARM_L].x, -1.25, sb),
-        lerp(this.targetEuler[BONE.UPPERARM_L].y, -0.25, sb),
-        lerp(this.targetEuler[BONE.UPPERARM_L].z, 0.42, sb)
+        lerp(this.targetEuler[BONE.UPPERARM_L].x, -1.18, sb),
+        lerp(this.targetEuler[BONE.UPPERARM_L].y, -0.22, sb),
+        lerp(this.targetEuler[BONE.UPPERARM_L].z, 0.08, sb)
       );
       this.targetEuler[BONE.LOWERARM_L].set(
-        lerp(this.targetEuler[BONE.LOWERARM_L].x, -0.82, sb),
-        lerp(this.targetEuler[BONE.LOWERARM_L].y, -0.55, sb),
+        lerp(this.targetEuler[BONE.LOWERARM_L].x, -0.78, sb),
+        lerp(this.targetEuler[BONE.LOWERARM_L].y, -0.45, sb),
         0
       );
-      // Tuck blade guard back ready for counter-cleave
       this.targetEuler[BONE.UPPERARM_R].set(
-        lerp(this.targetEuler[BONE.UPPERARM_R].x, 0.12, sb),
-        lerp(this.targetEuler[BONE.UPPERARM_R].y, -0.22, sb),
-        lerp(this.targetEuler[BONE.UPPERARM_R].z, -0.42, sb)
+        lerp(this.targetEuler[BONE.UPPERARM_R].x, 0.10, sb),
+        lerp(this.targetEuler[BONE.UPPERARM_R].y, -0.18, sb),
+        lerp(this.targetEuler[BONE.UPPERARM_R].z, -0.08, sb)
       );
-      this.targetEuler[BONE.LOWERARM_R].x = lerp(this.targetEuler[BONE.LOWERARM_R].x, -0.95, sb);
+      this.targetEuler[BONE.LOWERARM_R].x = lerp(this.targetEuler[BONE.LOWERARM_R].x, -0.88, sb);
     }
 
     // =========================================================================

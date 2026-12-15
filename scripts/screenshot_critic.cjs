@@ -56,11 +56,11 @@ async function captureSuite({ url, outDir }) {
 
     await page.goto(url, { waitUntil: 'load', timeout: 45000 });
     await page.evaluate(async () => {
-      const deadline = performance.now() + 12000;
+      const deadline = performance.now() + 25000;
       while (window.__AAA_READY__ !== true && performance.now() < deadline) {
         await new Promise((r) => setTimeout(r, 100));
       }
-      for (let i = 0; i < 20; i++) {
+      for (let i = 0; i < 4; i++) {
         await new Promise((r) => requestAnimationFrame(r));
       }
     });
@@ -71,7 +71,7 @@ async function captureSuite({ url, outDir }) {
       const stats = await page.evaluate(async (fnSrc) => {
         const fn = eval(`(${fnSrc})`);
         await fn();
-        for (let i = 0; i < 8; i++) {
+        for (let i = 0; i < 3; i++) {
           await new Promise((r) => requestAnimationFrame(r));
         }
         const srcCanvas = document.querySelector('canvas');

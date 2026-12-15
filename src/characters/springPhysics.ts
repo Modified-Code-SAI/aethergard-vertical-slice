@@ -134,6 +134,15 @@ export class SecondarySpringPhysics {
       cb.rotation.x = px;
       cb.rotation.z = rz;
       cb.rotation.y = rz * 0.35;
+
+      // Mirror spring rotations onto attached sculpted 4-bone crimson cape SkinnedMesh!
+      if (rig.capeMirrorBones && rig.capeMirrorBones[i]) {
+        const mb = rig.capeMirrorBones[i];
+        mb.rotation.order = 'YXZ';
+        mb.rotation.x = px;
+        mb.rotation.z = rz;
+        mb.rotation.y = rz * 0.35;
+      }
     }
   }
 }

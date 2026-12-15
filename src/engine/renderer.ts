@@ -181,8 +181,8 @@ export function createAAARenderer(canvas: HTMLCanvasElement): RendererContext {
   renderer.info.autoReset = false;
 
   const scene = new THREE.Scene();
-  // Atmospheric golden-azure citadel horizon fog
-  scene.fog = new THREE.FogExp2(0x8ba2ba, 0.0072);
+  // Warm golden-hour sunlit cathedral atmospheric mist matching citadel_arena_target
+  scene.fog = new THREE.FogExp2(0xc4b096, 0.0062);
 
   const camera = new THREE.PerspectiveCamera(
     60,
@@ -191,7 +191,8 @@ export function createAAARenderer(canvas: HTMLCanvasElement): RendererContext {
     380
   );
 
-  const sunDirection = new THREE.Vector3(0.58, 0.44, -0.68).normalize();
+  // Diagonal late-afternoon golden sun raking dramatically across the Gothic cloister arches!
+  const sunDirection = new THREE.Vector3(0.62, 0.39, -0.68).normalize();
 
   // Procedural Sky Dome
   const skyGeo = new THREE.SphereGeometry(260, 32, 20);
@@ -208,7 +209,7 @@ export function createAAARenderer(canvas: HTMLCanvasElement): RendererContext {
   skyMesh.frustumCulled = false;
   scene.add(skyMesh);
 
-  // Generate HDRI PMREM IBL directly from the golden-hour procedural sky + calibrated bounce cards
+  // Generate HDRI PMREM IBL directly from the golden-hour procedural sky + calibrated specular cards
   const pmrem = new THREE.PMREMGenerator(renderer);
   pmrem.compileEquirectangularShader();
   const envScene = new THREE.Scene();
@@ -225,10 +226,10 @@ export function createAAARenderer(canvas: HTMLCanvasElement): RendererContext {
   envSky.material.uniforms.uSunDir.value.copy(sunDirection);
   envScene.add(envSky);
 
-  // Calibrated specular highlight cards (crisp metallic edge glints without overblowing diffuse stone!)
+  // Calibrated golden sun specular card + cool sky bounce card for metallic baroque gold filigree glints!
   const warmBounceCard = new THREE.Mesh(
-    new THREE.PlaneGeometry(18, 8),
-    new THREE.MeshBasicMaterial({ color: new THREE.Color(1.45, 1.15, 0.78), side: THREE.DoubleSide })
+    new THREE.PlaneGeometry(20, 9),
+    new THREE.MeshBasicMaterial({ color: new THREE.Color(1.75, 1.32, 0.84), side: THREE.DoubleSide })
   );
   warmBounceCard.position.copy(sunDirection).multiplyScalar(24);
   warmBounceCard.lookAt(0, 0, 0);
@@ -236,7 +237,7 @@ export function createAAARenderer(canvas: HTMLCanvasElement): RendererContext {
 
   const coolRimCard = new THREE.Mesh(
     new THREE.PlaneGeometry(18, 10),
-    new THREE.MeshBasicMaterial({ color: new THREE.Color(0.38, 0.65, 1.15), side: THREE.DoubleSide })
+    new THREE.MeshBasicMaterial({ color: new THREE.Color(0.42, 0.72, 1.25), side: THREE.DoubleSide })
   );
   coolRimCard.position.set(-sunDirection.x * 22, 10, -sunDirection.z * 22);
   coolRimCard.lookAt(0, 0, 0);
@@ -252,32 +253,32 @@ export function createAAARenderer(canvas: HTMLCanvasElement): RendererContext {
   coolRimCard.geometry.dispose();
   (coolRimCard.material as THREE.Material).dispose();
 
-  // Three-Point Cinematic Sunlit Citadel Lighting (Rich Key-to-Fill Contrast!)
+  // Three-Point Cinematic Golden-Hour Citadel Lighting (Dramatic Sunlit Pools + Deep Cool Shadows!)
   // 1. Key Light (Golden-hour Sun with crisp 2048x2048 PCFSoft shadow map)
-  const keyLight = new THREE.DirectionalLight(0xffebd0, 2.35);
+  const keyLight = new THREE.DirectionalLight(0xffe3b8, 2.75);
   keyLight.position.copy(sunDirection).multiplyScalar(54);
   keyLight.castShadow = true;
   keyLight.shadow.mapSize.set(2048, 2048);
   keyLight.shadow.camera.near = 6;
-  keyLight.shadow.camera.far = 128;
+  keyLight.shadow.camera.far = 132;
   const shadowExtent = 34;
   keyLight.shadow.camera.left = -shadowExtent;
   keyLight.shadow.camera.right = shadowExtent;
   keyLight.shadow.camera.top = shadowExtent;
   keyLight.shadow.camera.bottom = -shadowExtent;
-  keyLight.shadow.bias = -0.00022;
-  keyLight.shadow.normalBias = 0.024;
-  keyLight.shadow.radius = 2.2;
+  keyLight.shadow.bias = -0.0002;
+  keyLight.shadow.normalBias = 0.022;
+  keyLight.shadow.radius = 2.4;
   scene.add(keyLight);
   scene.add(keyLight.target);
 
-  // 2. Hemisphere Sky + Warm Sandstone Bounce Fill (balanced so shadow crevices keep rich depth)
-  const hemiLight = new THREE.HemisphereLight(0x76b2f5, 0x6e533a, 0.50);
+  // 2. Cool Sky + Warm Sandstone Bounce Fill (calibrated for rich shadow depth inside Gothic arches!)
+  const hemiLight = new THREE.HemisphereLight(0x78b2f2, 0x5c4632, 0.48);
   scene.add(hemiLight);
 
-  // 3. Cool Azure Rim / Separation Light (separates dark/metallic hero silhouettes cleanly!)
-  const rimLight = new THREE.DirectionalLight(0x6bb8ff, 0.92);
-  rimLight.position.set(-sunDirection.x * 40, 18, -sunDirection.z * 40);
+  // 3. Cool Azure Rim / Separation Light (sculpts metallic armor silhouettes cleanly against stone!)
+  const rimLight = new THREE.DirectionalLight(0x74bcff, 0.96);
+  rimLight.position.set(-sunDirection.x * 40, 16, -sunDirection.z * 40);
   scene.add(rimLight);
 
   // Linear HDR HalfFloat Post-Processing Composer

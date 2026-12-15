@@ -312,16 +312,17 @@ export class CombatSystem {
     champ.cooldowns = { lmb: 0, rmb: 0, q: 0, f: 0, e: 0 };
     champ.ultCharge = Math.max(champ.ultCharge, 50);
 
-    this.vfx.spawnShockwave(champ.body.position, trailColor, 0.3, 2.6, 0.35);
-    this.vfx.particles.spawnBurst(champ.body.position.clone().add(new THREE.Vector3(0, 1.0, 0)), 42, {
-      speedMin: 1.5,
-      speedMax: 5.5,
-      sizeMin: 0.16,
-      sizeMax: 0.36,
-      lifeMin: 0.35,
-      lifeMax: 0.75,
-      colorStart: nextHeroId === 'templar' ? [4.8, 3.6, 0.9] : [1.2, 3.8, 5.2],
-      colorEnd: [1.0, 0.8, 0.4],
+    this.vfx.spawnShockwave(champ.body.position, trailColor, 0.3, 2.2, 0.28);
+    this.vfx.particles.spawnBurst(champ.body.position.clone().add(new THREE.Vector3(0, 0.9, 0)), 24, {
+      speedMin: 2.2,
+      speedMax: 4.8,
+      sizeMin: 0.04,
+      sizeMax: 0.10,
+      lifeMin: 0.18,
+      lifeMax: 0.32,
+      spreadRadius: 0.48,
+      colorStart: nextHeroId === 'templar' ? [3.6, 2.6, 0.7] : [0.8, 2.8, 4.2],
+      colorEnd: [0.9, 0.7, 0.35],
     });
     this.audio.play3D('phase_blink', champ.body.position, { gain: 0.65 });
   }
