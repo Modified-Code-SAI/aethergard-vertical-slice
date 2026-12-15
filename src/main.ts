@@ -12,6 +12,7 @@ import { AbilitySlot, HeroId, HudSnapshot, MatchMode, MinimapEntity } from './ty
 import { NeoDarkHUD } from './ui/hud';
 import { VFXManager } from './vfx/vfxManager';
 import { buildCitadelArena } from './world/citadelArena';
+import { preloadEnvironmentModels } from './world/envAssets';
 
 declare global {
   interface Window {
@@ -38,16 +39,17 @@ async function bootAethergard(): Promise<void> {
   const gfx = createAAARenderer(canvas);
   window.__AAA_RENDERER__ = gfx.renderer;
 
-  // 2. Load 1K Hand-Painted PBR Texture Stacks + All 10 Sculpted Rigged Hero/Weapon GLBs in parallel!
+  // 2. Load 1K Hand-Painted PBR Materials + All 20 Sculpted Hero & Environment GLBs in parallel!
   const materials = createPBRMaterialPack(gfx.renderer);
-  const arena = buildCitadelArena(materials);
-  gfx.scene.add(arena.group);
-
-  // 3. Initialize 60 Hz Rapier3D Physics World + Preload Sculpted GLB Assets concurrently!
-  const [physics] = await Promise.all([
-    PhysicsWorld.create(arena.boxColliders, arena.collisionMesh),
+  const [envModels] = await Promise.all([
+    preloadEnvironmentModels(gfx.renderer),
     preloadHeroModels(gfx.renderer),
   ]);
+
+  // 3. Assemble GPU-Instanced Sculpted Sunlit Citadel Arena & Initialize 60 Hz Rapier3D Physics World
+  const arena = buildCitadelArena(materials, envModels);
+  gfx.scene.add(arena.group);
+  const physics = await PhysicsWorld.create(arena.boxColliders, arena.collisionMesh);
 
   // 4. Initialize GPU Soft Particles, Volumetric VFX Manager & Studio 3D HRTF Audio Engine
   const vfx = new VFXManager(gfx.scene, arena.brazierPositions);

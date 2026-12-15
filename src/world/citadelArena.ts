@@ -3,6 +3,7 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import { MeshBVH, acceleratedRaycast } from 'three-mesh-bvh';
 import { PBRMaterialPack } from '../materials/pbrForge';
 import { ArenaBounds, TeamId } from '../types/game';
+import { EnvironmentModelPack, createSculptedInstances } from './envAssets';
 
 // Patch Three.js raycast for sub-millisecond BVH acceleration
 THREE.Mesh.prototype.raycast = acceleratedRaycast;
@@ -54,7 +55,7 @@ function normalizeGeo(raw: THREE.BufferGeometry): THREE.BufferGeometry {
   return g;
 }
 
-/** Applies triplanar world-space UV projection so carved stonework tiles seamlessly with zero distortion! */
+/** Applies triplanar world-space UV projection so structural stonework tiles seamlessly with zero distortion. */
 function applyWorldBoxUVs(g: THREE.BufferGeometry, uvScale: number): THREE.BufferGeometry {
   const normGeo = normalizeGeo(g);
   const pos = normGeo.attributes.position;
@@ -114,263 +115,23 @@ function createCylinderGeo(
   return applyWorldBoxUVs(g, uvScale);
 }
 
-/**
- * Creates a true 3D Extruded Pointed Gothic Lancet Arch Bay with pierced doorway opening,
- * beveled Gothic archivolts, and flanking engaged piers (matches sunlit cathedral cloisters!).
- */
-function buildGothicArchWall(
-  spanW: number,
-  totalH: number,
-  depth: number,
-  openW: number,
-  springY: number,
-  apexY: number,
-  uvScale = 0.22
-): THREE.BufferGeometry {
-  const hw = spanW * 0.5;
-  const ohw = Math.min(openW * 0.5, hw - 0.32);
-
-  // Outer rectangular stone bay with genuine pointed Gothic lancet arch cutout!
-  const shape = new THREE.Shape();
-  shape.moveTo(-hw, 0);
-  shape.lineTo(-ohw, 0);
-  shape.lineTo(-ohw, springY);
-  // Left pointed Gothic curve meeting apex cleanly
-  shape.quadraticCurveTo(-ohw, apexY - (apexY - springY) * 0.24, 0, apexY);
-  // Right pointed Gothic curve
-  shape.quadraticCurveTo(ohw, apexY - (apexY - springY) * 0.24, ohw, springY);
-  shape.lineTo(ohw, 0);
-  shape.lineTo(hw, 0);
-  shape.lineTo(hw, totalH);
-  shape.lineTo(-hw, totalH);
-  shape.closePath();
-
-  const extrude = new THREE.ExtrudeGeometry(shape, {
-    depth,
-    bevelEnabled: false,
-    curveSegments: 6,
-  });
-  extrude.translate(0, 0, -depth * 0.5);
-  return applyWorldBoxUVs(extrude, uvScale);
+function makeTransform(
+  x: number,
+  y: number,
+  z: number,
+  rotY = 0,
+  sx = 1,
+  sy = 1,
+  sz = 1
+): THREE.Matrix4 {
+  const m = new THREE.Matrix4();
+  const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), rotY);
+  m.compose(new THREE.Vector3(x, y, z), q, new THREE.Vector3(sx, sy, sz));
+  return m;
 }
 
 /**
- * Builds a protruding carved Gothic Archivolt Molding Rib tracing the pointed arch rim!
- */
-function buildGothicArchRib(
-  openW: number,
-  springY: number,
-  apexY: number,
-  ribW: number,
-  depth: number
-): THREE.BufferGeometry {
-  const ohw = openW * 0.5;
-  const outerW = ohw + ribW;
-  const outerApex = apexY + ribW * 1.15;
-
-  const shape = new THREE.Shape();
-  shape.moveTo(-outerW, springY);
-  shape.quadraticCurveTo(-outerW, outerApex - (outerApex - springY) * 0.24, 0, outerApex);
-  shape.quadraticCurveTo(outerW, outerApex - (outerApex - springY) * 0.24, outerW, springY);
-  shape.lineTo(ohw, springY);
-  shape.quadraticCurveTo(ohw, apexY - (apexY - springY) * 0.24, 0, apexY);
-  shape.quadraticCurveTo(-ohw, apexY - (apexY - springY) * 0.24, -ohw, springY);
-  shape.closePath();
-
-  const geo = new THREE.ExtrudeGeometry(shape, {
-    depth,
-    bevelEnabled: false,
-    curveSegments: 6,
-  });
-  geo.translate(0, 0, -depth * 0.5);
-  return applyWorldBoxUVs(geo, 0.28);
-}
-
-/**
- * Builds a single carved classical turned-lathe stone baluster (reused across all balconies & terraces).
- */
-function createBalusterTemplate(): THREE.BufferGeometry {
-  const pts = [
-    new THREE.Vector2(0.085, 0.0),
-    new THREE.Vector2(0.052, 0.14),
-    new THREE.Vector2(0.084, 0.38),
-    new THREE.Vector2(0.046, 0.62),
-    new THREE.Vector2(0.085, 0.78),
-  ];
-  const g = new THREE.LatheGeometry(pts, 5);
-  return applyWorldBoxUVs(g, 0.35);
-}
-
-/**
- * Creates a carved Mediterranean sandstone urn planter for our courtyard cypress trees.
- */
-function createUrnPlanterTemplate(): THREE.BufferGeometry {
-  const pts = [
-    new THREE.Vector2(0.01, 0.0),
-    new THREE.Vector2(0.42, 0.0),
-    new THREE.Vector2(0.32, 0.26),
-    new THREE.Vector2(0.60, 0.72),
-    new THREE.Vector2(0.54, 0.94),
-    new THREE.Vector2(0.66, 1.04),
-    new THREE.Vector2(0.48, 0.96),
-  ];
-  const g = new THREE.LatheGeometry(pts, 8);
-  return applyWorldBoxUVs(g, 0.32);
-}
-
-/**
- * Creates a smooth, organically ruffled Mediterranean Italian Cypress Tree spire (classic flame silhouette!).
- */
-function buildCypressCrownGeo(
-  cx: number,
-  baseY: number,
-  cz: number,
-  height: number,
-  maxRadius: number,
-  seed: number
-): THREE.BufferGeometry[] {
-  const segsY = 14;
-  const pts: THREE.Vector2[] = [];
-  for (let i = 0; i <= segsY; i++) {
-    const t = i / segsY;
-    const y = t * height;
-    // Classic slender Mediterranean cypress flame silhouette with natural organic foliage tufts
-    let env = 0;
-    if (t < 0.08) {
-      env = THREE.MathUtils.lerp(0.18, 0.72, t / 0.08);
-    } else {
-      const u = (t - 0.08) / 0.92;
-      env = Math.pow(Math.sin(Math.pow(u, 0.52) * Math.PI * 0.96), 0.78) * (1.0 - u * 0.42);
-    }
-    const ruffle = 1.0 + Math.sin(t * 22.0 + seed * 3.1) * 0.09 + Math.cos(t * 37.0 - seed) * 0.05;
-    const r = i === segsY ? 0.02 : Math.max(0.05, maxRadius * env * ruffle);
-    pts.push(new THREE.Vector2(r, y));
-  }
-  const geo = new THREE.LatheGeometry(pts, 12);
-  // Subtle organic azimuthal bough undulation so no cypress looks like a mathematical cone!
-  const pos = geo.attributes.position;
-  for (let i = 0; i < pos.count; i++) {
-    const px = pos.getX(i);
-    const py = pos.getY(i);
-    const pz = pos.getZ(i);
-    const ang = Math.atan2(pz, px);
-    const bump = 1.0 + Math.sin(ang * 5.0 + py * 2.4 + seed) * 0.08 + Math.cos(ang * 3.0 - py * 3.6) * 0.06;
-    pos.setXYZ(i, px * bump, py, pz * bump);
-  }
-  geo.computeVertexNormals();
-  // Use clean cylindrical Lathe UVs scaled for crisp seamless cypress foliage needles from base to tip!
-  const uv = geo.attributes.uv;
-  for (let i = 0; i < uv.count; i++) {
-    uv.setXY(i, uv.getX(i) * 3.5, uv.getY(i) * 5.0);
-  }
-  geo.rotateY(seed);
-  geo.translate(cx, baseY, cz);
-  return [normalizeGeo(geo)];
-}
-
-/**
- * Creates lush, continuous clinging emerald ivy drapes cascading organically down Gothic stone walls & balustrades!
- */
-function buildIvyCascadeGeo(
-  cx: number,
-  topY: number,
-  cz: number,
-  width: number,
-  dropLen: number,
-  rotY: number,
-  seed: number
-): THREE.BufferGeometry[] {
-  const parts: THREE.BufferGeometry[] = [];
-  const cosR = Math.cos(rotY);
-  const sinR = Math.sin(rotY);
-
-  // Build 2 overlapping sculpted organic draped vine curtains clinging directly against the stonework!
-  const drapeCount = 2;
-  for (let d = 0; d < drapeCount; d++) {
-    const w = width * (d === 0 ? 0.95 : 0.65);
-    const h = dropLen * (d === 0 ? 1.0 : 0.72);
-    const segX = 6;
-    const segY = 7;
-    const g = new THREE.PlaneGeometry(w, h, segX, segY);
-    const pos = g.attributes.position;
-    for (let i = 0; i < pos.count; i++) {
-      const lx = pos.getX(i);
-      const ly = pos.getY(i); // +h/2 at top, -h/2 at bottom
-      const vNorm = (h * 0.5 - ly) / Math.max(h, 0.01); // 0 at top ledge, 1 at trailing vine tips
-      const uNorm = lx / Math.max(w * 0.5, 0.01); // -1..+1
-      // Organic tapered leafy curtain silhouette (wide at balustrade ledge, undulating vine tongues at bottom!)
-      const taper = 1.0 - vNorm * 0.55 + Math.sin(uNorm * 4.5 + seed + d * 2.1) * 0.14 * vNorm;
-      const tipJitter = Math.sin(uNorm * 7.2 + seed * 2.3 + d) * 0.24 * vNorm * vNorm;
-      const nx = lx * Math.max(0.18, taper);
-      const ny = ly - tipJitter;
-      // Hug stone facade closely with lush leafy thickness bulge!
-      const bulge = (0.04 + 0.12 * Math.sin(vNorm * Math.PI) * (1.0 - Math.abs(uNorm) * 0.45)) + d * 0.05;
-      pos.setXYZ(i, nx, ny, bulge);
-    }
-    g.computeVertexNormals();
-    const xOff = (d === 0 ? 0 : (Math.sin(seed * 4.7) * width * 0.18));
-    g.translate(xOff, -h * 0.45, 0);
-    g.rotateY(rotY);
-    g.translate(cx, topY, cz);
-    parts.push(applyWorldBoxUVs(g, 0.75));
-  }
-  return parts;
-}
-
-function createBannerMaterial(baseMat: THREE.MeshStandardMaterial): {
-  mat: THREE.MeshStandardMaterial;
-  uniforms: { uTime: { value: number } };
-} {
-  const mat = baseMat.clone();
-  const uniforms = { uTime: { value: 0 } };
-  mat.onBeforeCompile = (shader) => {
-    shader.uniforms.uTime = uniforms.uTime;
-    shader.vertexShader = shader.vertexShader.replace(
-      '#include <common>',
-      `#include <common>
-      uniform float uTime;`
-    );
-    shader.vertexShader = shader.vertexShader.replace(
-      '#include <begin_vertex>',
-      `#include <begin_vertex>
-      float hang = clamp(1.0 - uv.y, 0.0, 1.0);
-      float ripple = sin(uTime * 2.8 + position.y * 1.4 + position.x * 0.9) * 0.14 * hang * hang;
-      float sway = cos(uTime * 1.7 + position.y * 0.6) * 0.07 * hang;
-      transformed.z += ripple + sway;
-      transformed.x += sway * 0.32;`
-    );
-  };
-  return { mat, uniforms };
-}
-
-function createWindFoliageMaterial(baseMat: THREE.MeshStandardMaterial): {
-  mat: THREE.MeshStandardMaterial;
-  uniforms: { uTime: { value: number } };
-} {
-  const mat = baseMat.clone();
-  const uniforms = { uTime: { value: 0 } };
-  mat.onBeforeCompile = (shader) => {
-    shader.uniforms.uTime = uniforms.uTime;
-    shader.vertexShader = shader.vertexShader.replace(
-      '#include <common>',
-      `#include <common>
-      uniform float uTime;`
-    );
-    shader.vertexShader = shader.vertexShader.replace(
-      '#include <begin_vertex>',
-      `#include <begin_vertex>
-      float gust = sin(uTime * 1.65 + position.x * 0.35 + position.z * 0.28 + position.y * 0.6);
-      float flutter = cos(uTime * 3.4 + position.y * 2.1 + position.x * 1.7) * 0.015;
-      float amp = clamp((position.y - 1.0) * 0.018, 0.0, 0.065);
-      transformed.x += gust * amp + flutter;
-      transformed.z += gust * amp * 0.6;`
-    );
-  };
-  return { mat, uniforms };
-}
-
-/**
- * Volumetric Golden-Hour Sunbeam Light Shaft Shader streaming diagonally across the Gothic arches!
+ * Volumetric Golden-Hour Sunbeam Light Shaft Shader streaming diagonally across the Gothic arches.
  */
 function createSunbeamMaterial(): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
@@ -417,7 +178,7 @@ function createSunbeamMaterial(): THREE.ShaderMaterial {
 }
 
 /**
- * Volumetric Billowing Azure Sanctum Mist Plume rising softly from the glowing white-marble medallion!
+ * Volumetric Billowing Azure Sanctum Mist Plume rising softly from the glowing white-marble medallion.
  */
 function createSanctumMistMaterial(): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
@@ -481,22 +242,33 @@ function createSanctumMistMaterial(): THREE.ShaderMaterial {
   });
 }
 
-export function buildCitadelArena(materials: PBRMaterialPack): CitadelArena {
+export function buildCitadelArena(
+  materials: PBRMaterialPack,
+  envModels: EnvironmentModelPack
+): CitadelArena {
   const group = new THREE.Group();
   group.name = 'CitadelArena';
 
+  // Retained structural walkable stonework, recessed shadow alcoves, minimal gold trims & colliders
   const stoneParts: THREE.BufferGeometry[] = [];
   const darkAlcoveParts: THREE.BufferGeometry[] = [];
   const goldParts: THREE.BufferGeometry[] = [];
-  const emberParts: THREE.BufferGeometry[] = [];
-  const foliageParts: THREE.BufferGeometry[] = [];
   const colliderParts: THREE.BufferGeometry[] = [];
   const boxColliders: StaticBoxCollider[] = [];
   const minimapRects: MinimapRect[] = [];
   const brazierPositions: THREE.Vector3[] = [];
 
-  const balusterTemplate = createBalusterTemplate();
-  const urnTemplate = createUrnPlanterTemplate();
+  // GPU InstancedMesh transform buffers for all 10 sculpted full-PBR .glb environment kits
+  const archMatrices: THREE.Matrix4[] = [];
+  const pillarMatrices: THREE.Matrix4[] = [];
+  const balustradeMatrices: THREE.Matrix4[] = [];
+  const spireMatrices: THREE.Matrix4[] = [];
+  const cypressMatrices: THREE.Matrix4[] = [];
+  const ivyMatrices: THREE.Matrix4[] = [];
+  const bannerAllyMatrices: THREE.Matrix4[] = [];
+  const bannerEnemyMatrices: THREE.Matrix4[] = [];
+  const sconceMatrices: THREE.Matrix4[] = [];
+  const statueMatrices: THREE.Matrix4[] = [];
 
   const addStaticBox = (
     target: THREE.BufferGeometry[],
@@ -521,86 +293,72 @@ export function buildCitadelArena(materials: PBRMaterialPack): CitadelArena {
     }
   };
 
-  /** Adds a full open carved classical stone balustrade along X or Z! */
-  const addBalustrade = (
+  /**
+   * Places modular sculpted open classical stone balustrades (env_balustrade.glb, canonical 4.4m x 1.24m)
+   * along any segment (x0, z0) -> (x1, z1) with exact matching physical cover colliders.
+   */
+  const addSculptedBalustrade = (
     x0: number,
     z0: number,
     x1: number,
     z1: number,
     baseY: number,
-    collidable = true
+    collidable = true,
+    maxSegLen = 5.95
   ) => {
     const dx = x1 - x0;
     const dz = z1 - z0;
     const len = Math.hypot(dx, dz);
     if (len < 0.6) return;
-    const cx = (x0 + x1) * 0.5;
-    const cz = (z0 + z1) * 0.5;
-    const ang = Math.atan2(dx, dz); // local +Z runs along segment
+    // Local +X of env_balustrade.glb runs along the balustrade length
+    const rotY = Math.atan2(-dz, dx);
+    const nSegs = Math.max(1, Math.ceil(len / maxSegLen));
+    const segLen = len / nSegs;
+    const sx = segLen / 4.4;
 
-    const pushOriented = (g: THREE.BufferGeometry) => {
-      g.rotateY(ang);
-      g.translate(cx, baseY, cz);
-      stoneParts.push(applyWorldBoxUVs(g, 0.26));
-    };
-
-    // Bottom plinth curb & beveled stone top handrail
-    const bot = new THREE.BoxGeometry(0.42, 0.18, len);
-    bot.translate(0, 0.09, 0);
-    pushOriented(bot);
-
-    const top = new THREE.BoxGeometry(0.48, 0.14, len + 0.08);
-    top.translate(0, 0.99, 0);
-    pushOriented(top);
-
-    // Square end newel posts
-    for (const end of [-len * 0.5 + 0.16, len * 0.5 - 0.16]) {
-      const post = new THREE.BoxGeometry(0.44, 1.06, 0.44);
-      post.translate(0, 0.53, end);
-      pushOriented(post);
-      const cap = new THREE.BoxGeometry(0.52, 0.10, 0.52);
-      cap.translate(0, 1.10, end);
-      pushOriented(cap);
-    }
-
-    // Carved turned balusters spaced cleanly between newels
-    const innerLen = Math.max(0.2, len - 0.8);
-    const count = Math.max(2, Math.floor(innerLen / 0.52));
-    for (let i = 0; i < count; i++) {
-      const f = count === 1 ? 0 : i / (count - 1) - 0.5;
-      const b = balusterTemplate.clone();
-      b.translate(0, 0.16, f * innerLen);
-      pushOriented(b);
+    for (let i = 0; i < nSegs; i++) {
+      const f = (i + 0.5) / nSegs;
+      const px = x0 + dx * f;
+      const pz = z0 + dz * f;
+      balustradeMatrices.push(makeTransform(px, baseY, pz, rotY, sx, 1.0, 1.0));
     }
 
     if (collidable) {
+      const cx = (x0 + x1) * 0.5;
+      const cz = (z0 + z1) * 0.5;
       const isAlongZ = Math.abs(dz) >= Math.abs(dx);
-      const colW = isAlongZ ? 0.48 : len;
-      const colD = isAlongZ ? len : 0.48;
-      const colGeo = createBoxGeo(colW, 1.05, colD, cx, baseY + 0.525, cz, 0.2);
+      const colW = isAlongZ ? 0.52 : len;
+      const colD = isAlongZ ? len : 0.52;
+      const colGeo = createBoxGeo(colW, 1.08, colD, cx, baseY + 0.54, cz, 0.2);
       colliderParts.push(colGeo);
-      boxColliders.push({ cx, cy: baseY + 0.525, cz, hx: colW * 0.5, hy: 0.525, hz: colD * 0.5 });
+      boxColliders.push({ cx, cy: baseY + 0.54, cz, hx: colW * 0.5, hy: 0.54, hz: colD * 0.5 });
     }
   };
 
-  /** Places a carved sandstone urn planter + sculpted Italian Cypress tree! */
-  const addCypressPlanter = (x: number, y: number, z: number, height: number, radius: number, seed: number, collidable = true) => {
-    const urn = urnTemplate.clone();
-    urn.translate(x, y, z);
-    stoneParts.push(urn);
-    foliageParts.push(...buildCypressCrownGeo(x, y + 0.85, z, height, radius, seed));
+  /** Places a 360°-sculpted Mediterranean Italian Cypress in a carved fluted sandstone urn. */
+  const addSculptedCypress = (
+    x: number,
+    y: number,
+    z: number,
+    heightM: number,
+    seed: number,
+    collidable = true
+  ) => {
+    const sy = heightM / 5.8;
+    const sxz = sy * (0.94 + 0.12 * Math.abs(Math.sin(seed * 1.9)));
+    cypressMatrices.push(makeTransform(x, y, z, seed * 2.13, sxz, sy, sxz));
     if (collidable) {
-      const cGeo = createBoxGeo(1.15, 1.4, 1.15, x, y + 0.7, z, 0.2);
+      const cGeo = createBoxGeo(1.18, 1.5, 1.18, x, y + 0.75, z, 0.2);
       colliderParts.push(cGeo);
-      boxColliders.push({ cx: x, cy: y + 0.7, cz: z, hx: 0.575, hy: 0.7, hz: 0.575 });
+      boxColliders.push({ cx: x, cy: y + 0.75, cz: z, hx: 0.59, hy: 0.75, hz: 0.59 });
     }
   };
 
   /**
-   * Adds a complete Pointed Gothic Cloister Arcade Bay (pierced lancet arch + projecting archivolts
-   * + engaged fluted colonnette piers + deep recessed shadowy alcove + warm flickering wall sconce!).
+   * Assembles a row of sculpted pierced Pointed Gothic Cloister Archway Bays (env_gothic_arch.glb),
+   * backed by deep shadowed vaulted stone alcoves, glowing wrought-iron wall sconces, and cascading emerald ivy.
    */
-  const addGothicCloisterRow = (
+  const addSculptedCloisterRow = (
     count: number,
     bayW: number,
     bayH: number,
@@ -610,13 +368,20 @@ export function buildCitadelArena(materials: PBRMaterialPack): CitadelArena {
     startZ: number,
     rotY: number,
     withSconces: boolean,
-    withIvy: boolean
+    withIvy: boolean,
+    ivyStride = 2
   ) => {
     const cosR = Math.cos(rotY);
     const sinR = Math.sin(rotY);
     const totalW = count * bayW;
 
-    const place = (g: THREE.BufferGeometry, lx: number, ly: number, lz: number, target: THREE.BufferGeometry[]) => {
+    const placeGeo = (
+      g: THREE.BufferGeometry,
+      lx: number,
+      ly: number,
+      lz: number,
+      target: THREE.BufferGeometry[]
+    ) => {
       g.rotateY(rotY);
       const wx = startX + lx * cosR + lz * sinR;
       const wz = startZ - lx * sinR + lz * cosR;
@@ -624,62 +389,62 @@ export function buildCitadelArena(materials: PBRMaterialPack): CitadelArena {
       target.push(g);
     };
 
+    const sx = (bayW * 1.015) / 5.2; // tiny 1.5% seam overlap so adjacent arch piers fuse cleanly
+    const sy = bayH / 5.2;
+
     for (let i = 0; i < count; i++) {
       const lx = (i - (count - 1) * 0.5) * bayW;
-      // Front Gothic Lancet Arch Spandrel
-      const openW = bayW * 0.68;
-      const springY = bayH * 0.50;
-      const apexY = bayH * 0.84;
-      const archWall = buildGothicArchWall(bayW, bayH, 0.72, openW, springY, apexY, 0.22);
-      place(archWall, lx, 0, 0, stoneParts);
+      const wx = startX + lx * cosR;
+      const wz = startZ - lx * sinR;
 
-      // Carved stepped Gothic Archivolt Molding projecting slightly toward courtyard (+Z local)
-      const rib = buildGothicArchRib(openW, springY, apexY, 0.28, 0.22);
-      place(rib, lx, 0, 0.36, stoneParts);
+      // Sculpted pierced Gothic Archway Bay facing +Z local (inward toward courtyard)
+      archMatrices.push(makeTransform(wx, baseY, wz, rotY, sx, sy, 1.0));
 
-      // Deep dark recessed alcove interior (back wall, ceiling vault slab, side shadow dividers)
-      if (alcoveDepth > 0.4) {
-        const backW = createBoxGeo(bayW + 0.08, bayH, 0.55, 0, bayH * 0.5, -alcoveDepth, 0.22);
-        place(backW, lx, 0, 0, darkAlcoveParts);
-        const ceil = createBoxGeo(bayW, 0.42, alcoveDepth, 0, bayH - 0.2, -alcoveDepth * 0.5, 0.22);
-        place(ceil, lx, 0, 0, darkAlcoveParts);
-        const divider = createBoxGeo(0.45, bayH, alcoveDepth, -bayW * 0.5, bayH * 0.5, -alcoveDepth * 0.5, 0.22);
-        place(divider, lx, 0, 0, darkAlcoveParts);
-        // Subtle recessed alcove floor slab
-        const aFloor = createBoxGeo(bayW, 0.16, alcoveDepth, 0, 0.08, -alcoveDepth * 0.5, 0.2);
-        place(aFloor, lx, 0, 0, darkAlcoveParts);
+      // Recessed dark vaulted alcove shell behind the pierced arch opening
+      if (alcoveDepth > 0.45) {
+        const backW = createBoxGeo(bayW + 0.06, bayH, 0.46, 0, bayH * 0.5, -alcoveDepth, 0.22);
+        placeGeo(backW, lx, 0, 0, darkAlcoveParts);
+        const ceil = createBoxGeo(bayW, 0.36, alcoveDepth, 0, bayH - 0.18, -alcoveDepth * 0.5, 0.22);
+        placeGeo(ceil, lx, 0, 0, darkAlcoveParts);
+        const divider = createBoxGeo(0.42, bayH, alcoveDepth, -bayW * 0.5, bayH * 0.5, -alcoveDepth * 0.5, 0.22);
+        placeGeo(divider, lx, 0, 0, darkAlcoveParts);
+        const aFloor = createBoxGeo(bayW, 0.14, alcoveDepth, 0, 0.07, -alcoveDepth * 0.5, 0.2);
+        placeGeo(aFloor, lx, 0, 0, darkAlcoveParts);
 
-        // Warm glowing iron wall sconce lantern deep inside alternate Gothic alcoves!
-        if (withSconces && i % 2 === 0) {
-          const sx = startX + lx * cosR + (-alcoveDepth + 0.52) * sinR;
-          const sz = startZ - lx * sinR + (-alcoveDepth + 0.52) * cosR;
-          const sy = baseY + bayH * 0.48;
-          goldParts.push(createCylinderGeo(0.14, 0.06, 0.38, 6, sx, sy - 0.18, sz));
-          emberParts.push(createCylinderGeo(0.11, 0.08, 0.26, 6, sx, sy + 0.08, sz));
-          brazierPositions.push(new THREE.Vector3(sx, sy + 0.16, sz));
+        // Sculpted Wrought-Iron & Glowing Amber Wall Sconce mounted in FULL PROFILE on the alcove inner side pier!
+        if (withSconces && i % 2 === 1) {
+          const pierX = lx - bayW * 0.36;
+          const alcoveZ = -alcoveDepth * 0.48;
+          const scX = startX + pierX * cosR + alcoveZ * sinR;
+          const scZ = startZ - pierX * sinR + alcoveZ * cosR;
+          const scY = baseY + bayH * 0.56;
+          // Aligns bracket to inner left pier so ornate wrought-iron scroll + glowing hexagonal lantern show in full profile!
+          sconceMatrices.push(makeTransform(scX, scY, scZ, rotY, 1.05, 1.05, 1.05));
+          const flameX = pierX + 0.52;
+          brazierPositions.push(
+            new THREE.Vector3(
+              startX + flameX * cosR + alcoveZ * sinR,
+              scY + 0.04,
+              startZ - flameX * sinR + alcoveZ * cosR
+            )
+          );
         }
       }
 
-      // Engaged stone pier between bays with stepped base plinth & carved capital
-      const pierX = lx - bayW * 0.5;
-      place(createBoxGeo(0.95, 0.52, 1.05, pierX, 0.26, 0.12, 0.25), 0, 0, 0, stoneParts);
-      place(createBoxGeo(0.72, springY - 0.3, 0.92, pierX, (springY + 0.2) * 0.5, 0.08, 0.24), 0, 0, 0, stoneParts);
-      place(createBoxGeo(0.96, 0.28, 1.08, pierX, springY + 0.05, 0.12, 0.25), 0, 0, 0, stoneParts);
-
-      // Cascading emerald ivy draping over alternating bays (flush against Gothic stonework!)
-      if (withIvy && (i % 2 === 0 || i === count - 1)) {
-        const ix = startX + (lx + 0.35) * cosR + 0.38 * sinR;
-        const iz = startZ - (lx + 0.35) * sinR + 0.38 * cosR;
-        foliageParts.push(...buildIvyCascadeGeo(ix, baseY + bayH + 0.28, iz, bayW * 0.56, 1.85 + (i % 3) * 0.55, rotY, i * 3.7 + startX));
+      // Cascading sculpted emerald ivy garlands clinging flush across Gothic arch cornices
+      if (withIvy && i % ivyStride === 0) {
+        const izOff = 0.47;
+        const ix = startX + (lx + ((i % 3) - 1) * 0.22) * cosR + izOff * sinR;
+        const iz = startZ - (lx + ((i % 3) - 1) * 0.22) * sinR + izOff * cosR;
+        const ivyWScale = (bayW * 0.68) / 3.2;
+        const ivyHScale = (1.65 + (i % 3) * 0.36) / 3.2;
+        ivyMatrices.push(makeTransform(ix, baseY + bayH + 0.18, iz, rotY, ivyWScale, ivyHScale, 1.0));
       }
     }
 
-    // Final end pier & overhanging stone cornice frieze spanning entire arcade row
-    const endX = totalW * 0.5;
-    place(createBoxGeo(0.95, 0.52, 1.05, endX, 0.26, 0.12, 0.25), 0, 0, 0, stoneParts);
-    place(createBoxGeo(0.72, bayH * 0.5, 0.92, endX, bayH * 0.25, 0.08, 0.24), 0, 0, 0, stoneParts);
-    place(createBoxGeo(totalW + 0.8, 0.42, 1.25, 0, bayH + 0.21, 0.18, 0.24), 0, 0, 0, stoneParts);
-    place(createBoxGeo(totalW + 0.9, 0.14, 1.32, 0, bayH + 0.45, 0.22, 0.35), 0, 0, 0, goldParts);
+    // Continuous top sandstone entablature cornice & subtle gilt molding uniting the cloister row
+    placeGeo(createBoxGeo(totalW + 0.6, 0.36, 1.18, 0, bayH + 0.18, 0.12, 0.24), 0, 0, 0, stoneParts);
+    placeGeo(createBoxGeo(totalW + 0.7, 0.12, 1.24, 0, bayH + 0.40, 0.16, 0.35), 0, 0, 0, goldParts);
   };
 
   // =========================================================================
@@ -697,11 +462,9 @@ export function buildCitadelArena(materials: PBRMaterialPack): CitadelArena {
   // =========================================================================
   // 2. ORNATE OCTAGONAL WHITE-MARBLE & BRONZE SANCTUM MEDALLION + AZURE MIST
   // =========================================================================
-  // Subtle recessed octagonal carved sandstone curbstone platform (low 2-step rise for Foot IK!)
   const daisOuter = createCylinderGeo(7.35, 7.65, 0.16, 8, 0, 0.08, 0, 0.24);
   const daisInner = createCylinderGeo(6.15, 6.40, 0.16, 8, 0, 0.24, 0, 0.24);
   stoneParts.push(daisOuter, daisInner);
-  // Bronze inlaid octagonal bevel collar framing the outer rim just below the white-marble top surface!
   goldParts.push(createCylinderGeo(6.24, 6.32, 0.045, 8, 0, 0.325, 0, 0.45));
 
   colliderParts.push(daisOuter.clone(), daisInner.clone());
@@ -709,9 +472,7 @@ export function buildCitadelArena(materials: PBRMaterialPack): CitadelArena {
   boxColliders.push({ cx: 0, cy: 0.24, cz: 0, hx: 5.65, hy: 0.08, hz: 5.65 });
   minimapRects.push({ x: 0, z: 0, w: 12.6, d: 12.6, kind: 'dais' });
 
-  // Real 1024x1024 Hand-Painted White-Marble & Bronze Glowing Sanctum Medallion Top Surface (sits cleanly ON TOP!)
   const medallionGeo = new THREE.CylinderGeometry(5.96, 6.02, 0.032, 8);
-  // Align flat octagonal faces to match daisInner (default CylinderGeometry 8-seg alignment!)
   const mPos = medallionGeo.attributes.position;
   const mUv = medallionGeo.attributes.uv;
   for (let i = 0; i < mPos.count; i++) {
@@ -724,7 +485,6 @@ export function buildCitadelArena(materials: PBRMaterialPack): CitadelArena {
   medallionMesh.receiveShadow = true;
   group.add(medallionMesh);
 
-  // Dynamic Animated Capture Progress Ring Shader around the Medallion Rim
   const captureRingMat = new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
@@ -758,7 +518,7 @@ export function buildCitadelArena(materials: PBRMaterialPack): CitadelArena {
         float runeTicks = smoothstep(0.35, 0.65, sin(ang * 24.0 + uTime * 0.8));
         float radialEdge = smoothstep(0.0, 0.2, vUv.y) * smoothstep(1.0, 0.8, vUv.y);
         float alpha = radialEdge * (0.24 + fill * 0.48) * (0.78 + runeTicks * 0.22);
-        vec3 col = uColor * (1.2 + fill * 1.35) * pulse;
+        vec3 col = clamp(uColor * (1.2 + fill * 1.35) * pulse, vec3(0.0), vec3(6.0));
         gl_FragColor = vec4(col, alpha);
       }
     `,
@@ -768,7 +528,6 @@ export function buildCitadelArena(materials: PBRMaterialPack): CitadelArena {
   captureRingGeo.translate(0, 0.386, 0);
   group.add(new THREE.Mesh(captureRingGeo, captureRingMat));
 
-  // Delicate Ethereal Volumetric Misty Azure Vapors rising softly from the Medallion Center (citadel_arena_target!)
   const sanctumMistMat = createSanctumMistMaterial();
   const mistInner = new THREE.CylinderGeometry(1.35, 1.95, 1.75, 28, 1, true);
   mistInner.translate(0, 1.25, 0);
@@ -781,7 +540,7 @@ export function buildCitadelArena(materials: PBRMaterialPack): CitadelArena {
   group.add(mistMeshA, mistMeshB);
 
   // =========================================================================
-  // 3. EAST & WEST TWO-STORY GOTHIC CLOISTER COLONNADES, BALUSTRADES & STAIRCASES
+  // 3. EAST & WEST TWO-STORY SCULPTED GOTHIC CLOISTERS, BALUSTRADES & STAIRCASES
   // =========================================================================
   const platformH = 2.8;
   const sideX = 19.2;
@@ -790,41 +549,34 @@ export function buildCitadelArena(materials: PBRMaterialPack): CitadelArena {
 
   for (const dir of [-1, 1]) {
     const px = dir * sideX;
-    const faceRot = dir > 0 ? -Math.PI * 0.5 : Math.PI * 0.5; // faces inward toward courtyard!
+    const faceRot = dir > 0 ? -Math.PI * 0.5 : Math.PI * 0.5;
     const innerEdgeX = px - dir * 4.75;
 
-    // Main elevated stone terrace deck (9.5m wide x 15m long, y = 2.8m)
+    // Walkable elevated stone terrace deck (9.5m wide x 15m long, y = 2.8m)
     addStaticBox(stoneParts, 9.5, platformH, 15.0, px, platformH * 0.5, 0, true, 'highground', 0.22);
 
-    // Lower Gothic blind arcade arches carved right along the terrace facade!
-    addGothicCloisterRow(3, 4.8, platformH, 1.1, innerEdgeX + dir * 0.35, 0, 0, faceRot, true, true);
+    // Lower blind Gothic arcade along the terrace facade (4 sculpted arch bays = 14.8m!)
+    addSculptedCloisterRow(4, 3.7, platformH, 0.0, innerEdgeX - dir * 0.10, 0, 0, faceRot, false, true, 2);
 
-    // Carved Classical Turned-Lathe Stone Balustrades flanking open central overlook lane!
-    addBalustrade(innerEdgeX + dir * 0.25, -7.2, innerEdgeX + dir * 0.25, -2.6, platformH, true);
-    addBalustrade(innerEdgeX + dir * 0.25, 2.6, innerEdgeX + dir * 0.25, 7.2, platformH, true);
+    // Sculpted Open Classical Stone Balustrades flanking the open central overlook lane
+    addSculptedBalustrade(innerEdgeX + dir * 0.25, -7.2, innerEdgeX + dir * 0.25, -2.6, platformH, true);
+    addSculptedBalustrade(innerEdgeX + dir * 0.25, 2.6, innerEdgeX + dir * 0.25, 7.2, platformH, true);
 
-    // Upper Second-Story Pointed Gothic Cathedral Arcade rising behind the elevated terrace!
-    addGothicCloisterRow(5, 4.6, 5.4, 2.6, px + dir * 2.6, platformH, 0, faceRot, true, true);
+    // Upper Second-Story Sculpted Gothic Cathedral Arcade rising behind the elevated terrace (5 bays)
+    addSculptedCloisterRow(5, 4.6, 5.4, 2.5, px + dir * 2.6, platformH, 0, faceRot, true, true, 2);
 
-    // Upper rooftop turned stone balustrade crowning the second story!
-    addBalustrade(px + dir * 2.2, -11.4, px + dir * 2.2, 11.4, platformH + 5.82, false);
+    // Upper rooftop sculpted balustrade crowning the second story (4 modular sections)
+    addSculptedBalustrade(px + dir * 2.35, -11.4, px + dir * 2.35, 11.4, platformH + 5.76, false, 6.0);
 
-    // Third-story Gothic Cathedral Gables & Lancet Belfry rising above the East/West cloister!
-    for (const bz of [-8.8, 8.8]) {
-      const bx = px + dir * 5.2;
-      stoneParts.push(createBoxGeo(4.4, 14.5, 4.4, bx, 7.25, bz, 0.2));
-      goldParts.push(createBoxGeo(4.65, 0.26, 4.65, bx, 14.6, bz, 0.35));
-      stoneParts.push(createCylinderGeo(0.25, 3.1, 5.6, 4, bx, 17.5, bz, 0.22));
-      // Tall cypress urn planters flanking the lower courtyard cloister piers!
-      addCypressPlanter(innerEdgeX - dir * 1.1, 0, bz * 1.35, 5.4, 0.92, bz + dir * 5, true);
-    }
-    // Courtyard-edge cypress urns framing the staircases
-    addCypressPlanter(innerEdgeX - dir * 1.0, 0, -6.9, 4.8, 0.86, dir * 11, true);
-    addCypressPlanter(innerEdgeX - dir * 1.0, 0, 6.9, 4.8, 0.86, dir * 17, true);
+    // Sculpted Cypress Urns flanking the East & West staircases and courtyard edges
+    addSculptedCypress(innerEdgeX - dir * 1.15, 0, -11.8, 5.8, -8.8 + dir * 5, true);
+    addSculptedCypress(innerEdgeX - dir * 1.15, 0, 11.8, 5.8, 8.8 + dir * 5, true);
+    addSculptedCypress(innerEdgeX - dir * 1.05, 0, -6.9, 5.1, dir * 11, true);
+    addSculptedCypress(innerEdgeX - dir * 1.05, 0, 6.9, 5.1, dir * 17, true);
 
     // Walkable Grand Stone Staircases (North & South approaches — 14 smooth steps each!)
     const numSteps = 14;
-    const stepRise = platformH / numSteps; // 0.20 m rise per step
+    const stepRise = platformH / numSteps;
     const stepRun = 0.44;
     const stairW = 4.8;
     const stairX = px - dir * 1.35;
@@ -844,58 +596,61 @@ export function buildCitadelArena(materials: PBRMaterialPack): CitadelArena {
         kind: 'stair',
       });
 
-      // Stepped carved sandstone stair cheek walls with beveled trim
       const strLen = numSteps * stepRun;
       const strCenterZ = stairStartZ + zSign * (strLen * 0.5);
       addStaticBox(stoneParts, 0.54, 1.15, strLen, stairX - stairW * 0.5 - 0.27, 0.575, strCenterZ, true);
       addStaticBox(stoneParts, 0.54, 1.15, strLen, stairX + stairW * 0.5 + 0.27, 0.575, strCenterZ, true);
     }
 
-    // Perimeter outer cloister walls sealing East/West ends beyond the staircases
+    // Perimeter outer cloister containment wall (casts architectural shadow & seals East/West bounds)
     const wx = dir * (hw - 0.8);
     addStaticBox(stoneParts, 1.6, 8.8, floorD, wx, 4.4, 0, true, 'wall');
   }
 
   // =========================================================================
-  // 4. NORTH & SOUTH MONUMENTAL GOTHIC ARCHWAY CLOISTERS + TWIN FLANKING STAIRS
-  //    (Directly composes the breathtaking background of citadel_arena_target!)
+  // 4. NORTH & SOUTH MONUMENTAL SCULPTED GOTHIC CLOISTERS & WINGED GUARDIANS
   // =========================================================================
   for (const zSign of [-1, 1]) {
-    const faceRot = zSign < 0 ? 0 : Math.PI; // faces inward toward courtyard center!
+    const faceRot = zSign < 0 ? 0 : Math.PI;
     const cloisterZ = zSign * (hd - 4.4);
     const outerWallZ = zSign * (hd - 0.8);
 
-    // Outer solid citadel perimeter collider wall
+    // Outer solid Citadel perimeter collider wall
     addStaticBox(stoneParts, floorW, 7.6, 1.6, 0, 3.8, outerWallZ, true, 'wall');
 
-    // Ground-Level Pointed Gothic Cloister Arcade spanning North & South ends!
-    // Left wing (3 Gothic arches) + Grand Central Portal Archway + Right wing (3 Gothic arches)
-    addGothicCloisterRow(7, 5.2, 5.2, 2.8, 0, 0, cloisterZ, faceRot, true, true);
+    // Ground-Level 7-Bay Sculpted Pointed Gothic Cloister Arcade spanning North & South ends
+    addSculptedCloisterRow(7, 5.2, 5.2, 2.7, 0, 0, cloisterZ, faceRot, true, true, 2);
 
-    // Classical Turned Stone Balustrade running cleanly along the entire upper gallery above the arches!
-    addBalustrade(-17.8, cloisterZ - zSign * 0.15, 17.8, cloisterZ - zSign * 0.15, 5.62, false);
+    // Upper gallery sculpted classical stone balustrade spanning across the cloister cornice (6 modular sections)
+    addSculptedBalustrade(-17.8, cloisterZ - zSign * 0.15, 17.8, cloisterZ - zSign * 0.15, 5.56, false, 6.2);
 
-    // Monumental Central Raised Overlook Terrace + Gothic Skybridge Arches above the center bay!
-    stoneParts.push(createBoxGeo(8.2, 1.2, 3.2, 0, 5.6, cloisterZ + zSign * 1.1, 0.22));
-    addGothicCloisterRow(3, 5.6, 4.8, 0.6, 0, 5.6, cloisterZ + zSign * 1.6, faceRot, false, true);
+    // Central raised overlook cornice + 3-Bay Sculpted Gothic Skybridge Arcade rising above the portal!
+    stoneParts.push(createBoxGeo(16.6, 0.8, 2.6, 0, 5.4, cloisterZ + zSign * 1.1, 0.22));
+    addSculptedCloisterRow(3, 5.4, 4.9, 0.0, 0, 5.6, cloisterZ + zSign * 1.5, faceRot, false, true, 2);
 
-    // Twin Octagonal Watchtower Turrets framing the grand central archway
+    // Twin Sculpted Gothic Belfry Spires framing the grand central portal skyline!
     for (const tx of [-9.4, 9.4]) {
-      stoneParts.push(createCylinderGeo(1.45, 1.62, 12.2, 8, tx, 6.1, cloisterZ + zSign * 1.6, 0.22));
-      stoneParts.push(createCylinderGeo(1.72, 1.55, 0.65, 8, tx, 12.4, cloisterZ + zSign * 1.6, 0.24));
-      goldParts.push(createCylinderGeo(1.78, 1.72, 0.22, 8, tx, 12.8, cloisterZ + zSign * 1.6, 0.38));
-      // Conical Gothic slate-sandstone turret spire
-      stoneParts.push(createCylinderGeo(0.16, 1.65, 4.4, 8, tx, 15.1, cloisterZ + zSign * 1.6, 0.24));
+      spireMatrices.push(makeTransform(tx, 5.0, cloisterZ + zSign * 1.9, faceRot, 0.36, 0.36, 0.36));
     }
 
-    // Cypress urn planters flanking the monumental central portal!
-    addCypressPlanter(-7.8, 0, cloisterZ - zSign * 1.35, 5.2, 0.88, zSign * 23, true);
-    addCypressPlanter(7.8, 0, cloisterZ - zSign * 1.35, 5.2, 0.88, zSign * 29, true);
-    // Upper balcony cypress trees peaking above the carved balustrades!
-    addCypressPlanter(-12.5, 5.6, cloisterZ + zSign * 0.8, 4.6, 0.78, zSign * 37, false);
-    addCypressPlanter(12.5, 5.6, cloisterZ + zSign * 0.8, 4.6, 0.78, zSign * 41, false);
+    // 4 Monumental Winged Sun-Guardian Marble & Gold Statues flanking the North & South portals!
+    for (const sx of [-5.8, 5.8]) {
+      const stZ = cloisterZ - zSign * 1.85;
+      const inwardAngle = (sx < 0 ? 1 : -1) * (zSign < 0 ? 0.24 : -0.24);
+      statueMatrices.push(makeTransform(sx, 0.0, stZ, faceRot + inwardAngle, 1.04, 1.04, 1.04));
 
-    // Solid colliders for cloister pier pillars along North/South so champions can't clip through piers
+      const sCol = createBoxGeo(1.85, 4.6, 1.65, sx, 2.3, stZ, 0.2);
+      colliderParts.push(sCol);
+      boxColliders.push({ cx: sx, cy: 2.3, cz: stZ, hx: 0.925, hy: 2.3, hz: 0.825 });
+    }
+
+    // Sculpted Mediterranean Cypress Urns framing the portal Guardians & upper gallery
+    addSculptedCypress(-9.4, 0, cloisterZ - zSign * 1.35, 5.6, zSign * 23, true);
+    addSculptedCypress(9.4, 0, cloisterZ - zSign * 1.35, 5.6, zSign * 29, true);
+    addSculptedCypress(-13.2, 5.55, cloisterZ + zSign * 0.75, 4.9, zSign * 37, false);
+    addSculptedCypress(13.2, 5.55, cloisterZ + zSign * 0.75, 4.9, zSign * 41, false);
+
+    // Solid pier colliders along North/South cloister bays
     for (const px of [-13.0, -7.8, -2.6, 2.6, 7.8, 13.0]) {
       const pCol = createBoxGeo(1.1, 5.4, 1.1, px, 2.7, cloisterZ, 0.2);
       colliderParts.push(pCol);
@@ -904,10 +659,8 @@ export function buildCitadelArena(materials: PBRMaterialPack): CitadelArena {
   }
 
   // =========================================================================
-  // 5. COURTYARD TACTICAL COVER PARAPETS & CARVED LANTERN BRAZIER PEDESTALS
-  //    (Clean, open sightlines around the white-marble medallion like citadel_arena_target!)
+  // 5. COURTYARD TACTICAL COVER PARAPETS & 360° FLUTED BRAZIER PILLARS
   // =========================================================================
-  // 4 Carved Gothic Stone Cover Pillars framing the mid-courtyard diagonals (low-profile architectural elegance!)
   const courtyardPillars: [number, number][] = [
     [-10.2, -9.8],
     [10.2, -9.8],
@@ -915,19 +668,22 @@ export function buildCitadelArena(materials: PBRMaterialPack): CitadelArena {
     [10.2, 9.8],
   ];
   for (const [px, pz] of courtyardPillars) {
-    addStaticBox(stoneParts, 2.1, 0.52, 2.1, px, 0.26, pz, true, 'pillar');
-    stoneParts.push(createCylinderGeo(0.62, 0.72, 5.4, 12, px, 3.2, pz, 0.25));
-    goldParts.push(createCylinderGeo(0.92, 0.68, 0.42, 12, px, 6.08, pz, 0.42));
-    stoneParts.push(createBoxGeo(1.9, 0.36, 1.9, px, 6.45, pz, 0.25));
-    emberParts.push(createCylinderGeo(0.58, 0.32, 0.28, 10, px, 6.78, pz));
-    brazierPositions.push(new THREE.Vector3(px, 7.05, pz));
+    // 360° Axial-Revolution Fluted Sandstone Pillar + Antique Bronze Capital + Glowing Ember Bowl
+    pillarMatrices.push(makeTransform(px, 0.0, pz, 0, 1.06, 1.0, 1.06));
+    brazierPositions.push(new THREE.Vector3(px, 6.96, pz));
 
-    const pCol = createBoxGeo(1.48, 6.6, 1.48, px, 3.3, pz, 0.2);
-    colliderParts.push(pCol);
+    // Exact solid tactical cover colliders & minimap markers
+    const pBaseCol = createBoxGeo(2.1, 0.52, 2.1, px, 0.26, pz, 0.2);
+    colliderParts.push(pBaseCol);
+    boxColliders.push({ cx: px, cy: 0.26, cz: pz, hx: 1.05, hy: 0.26, hz: 1.05 });
+    minimapRects.push({ x: px, z: pz, w: 2.1, d: 2.1, kind: 'pillar' });
+
+    const pShaftCol = createBoxGeo(1.48, 6.6, 1.48, px, 3.3, pz, 0.2);
+    colliderParts.push(pShaftCol);
     boxColliders.push({ cx: px, cy: 3.3, cz: pz, hx: 0.74, hy: 3.3, hz: 0.74 });
   }
 
-  // Waist-high carved sandstone cover balustrades on the flanks
+  // Waist-high sculpted stone cover balustrades around the courtyard flanks
   const coverParapets: [number, number, number, number][] = [
     [-10.8, -2.4, -10.8, 2.4],
     [10.8, -2.4, 10.8, 2.4],
@@ -937,7 +693,7 @@ export function buildCitadelArena(materials: PBRMaterialPack): CitadelArena {
     [3.2, 12.8, 6.6, 12.8],
   ];
   for (const [x0, z0, x1, z1] of coverParapets) {
-    addBalustrade(x0, z0, x1, z1, 0, true);
+    addSculptedBalustrade(x0, z0, x1, z1, 0, true);
     minimapRects.push({
       x: (x0 + x1) * 0.5,
       z: (z0 + z1) * 0.5,
@@ -948,53 +704,94 @@ export function buildCitadelArena(materials: PBRMaterialPack): CitadelArena {
   }
 
   // =========================================================================
-  // 6. SOARING DISTANT GOTHIC CATHEDRAL FLYING-BUTTRESS SPIRES (Epic Horizon!)
+  // 6. SOARING DISTANT SCULPTED GOTHIC CATHEDRAL SPIRES (Epic Golden-Hour Horizon!)
   // =========================================================================
-  const distantStoneParts: THREE.BufferGeometry[] = [];
-  const buildCathedralSpire = (sx: number, sz: number, baseH: number, width: number, rotY: number) => {
-    const tmp: THREE.BufferGeometry[] = [];
-    // Lower nave tower mass
-    tmp.push(createBoxGeo(width, baseH, width, 0, baseH * 0.5 - 3, 0, 0.14));
-    // Pointed upper belfry tier
-    const tier2H = baseH * 0.45;
-    tmp.push(createBoxGeo(width * 0.72, tier2H, width * 0.72, 0, baseH - 3 + tier2H * 0.5, 0, 0.16));
-    // Tall Gothic needle spire
-    const spireH = baseH * 0.55;
-    tmp.push(createCylinderGeo(0.25, width * 0.44, spireH, 8, 0, baseH - 3 + tier2H + spireH * 0.5, 0, 0.18));
-    // 4 Corner Gothic pinnacle spirelets (signature high-fantasy cathedral silhouette!)
-    for (const cx of [-1, 1]) {
-      for (const cz of [-1, 1]) {
-        const px = cx * width * 0.48;
-        const pz = cz * width * 0.48;
-        tmp.push(createBoxGeo(width * 0.22, baseH * 0.9, width * 0.22, px, baseH * 0.45 - 3, pz, 0.18));
-        tmp.push(createCylinderGeo(0.08, width * 0.18, baseH * 0.34, 6, px, baseH * 0.9 - 3 + baseH * 0.17, pz, 0.2));
-      }
-    }
-    // Sweeping Gothic arched flying-buttress wings!
-    for (const side of [-1, 1]) {
-      const wing = buildGothicArchWall(width * 1.1, baseH * 0.48, width * 0.26, width * 0.58, baseH * 0.18, baseH * 0.38, 0.15);
-      wing.translate(side * width * 0.95, baseH * 0.35, 0);
-      tmp.push(wing);
-    }
-
-    for (const g of tmp) {
-      g.rotateY(rotY);
-      g.translate(sx, 0, sz);
-      distantStoneParts.push(g);
-    }
-  };
-
-  // Grand North-East Sunlit Cathedral Citadel (rising right in front of the golden sun!)
-  buildCathedralSpire(22, -56, 30, 8.8, -0.25);
-  buildCathedralSpire(-28, -52, 24, 6.8, 0.22);
-  buildCathedralSpire(46, -24, 22, 6.2, -0.6);
-  buildCathedralSpire(-46, -22, 23, 6.4, 0.55);
-  buildCathedralSpire(0, 56, 26, 7.6, Math.PI);
-  buildCathedralSpire(44, 34, 20, 5.8, 0.4);
-  buildCathedralSpire(-44, 34, 20, 5.8, -0.4);
+  const horizonSpires: [number, number, number][] = [
+    [22, -54, 1.15],
+    [-28, -50, 0.94],
+    [46, -24, 0.88],
+    [-46, -22, 0.90],
+    [0, 54, 1.02],
+    [44, 34, 0.82],
+    [-44, 34, 0.82],
+  ];
+  for (const [sx, sz, sc] of horizonSpires) {
+    // Orient every soaring Gothic cathedral facade directly inward toward the sunlit courtyard!
+    const faceOrigin = Math.atan2(-sx, -sz);
+    spireMatrices.push(makeTransform(sx, -2.5, sz, faceOrigin, sc, sc, sc));
+  }
 
   // =========================================================================
-  // 7. MERGE STATIC ARCHITECTURAL BATCHES (Ultra-Low Draw Calls!)
+  // 7. RIPPLING SCULPTED HERALDIC BANNERS ON HAMMERED-GOLD SPEAR STANDARDS
+  // =========================================================================
+  const bannerSpecs: { x: number; y: number; z: number; ry: number; team: 'ally' | 'enemy' }[] = [
+    { x: -5.2, y: 9.2, z: 17.85, ry: Math.PI, team: 'ally' },
+    { x: 5.2, y: 9.2, z: 17.85, ry: Math.PI, team: 'ally' },
+    { x: -21.15, y: 7.8, z: 4.6, ry: Math.PI * 0.5, team: 'ally' },
+    { x: 21.15, y: 7.8, z: 4.6, ry: -Math.PI * 0.5, team: 'ally' },
+    { x: -5.2, y: 9.2, z: -17.85, ry: 0, team: 'enemy' },
+    { x: 5.2, y: 9.2, z: -17.85, ry: 0, team: 'enemy' },
+    { x: -21.15, y: 7.8, z: -4.6, ry: Math.PI * 0.5, team: 'enemy' },
+    { x: 21.15, y: 7.8, z: -4.6, ry: -Math.PI * 0.5, team: 'enemy' },
+  ];
+  for (const b of bannerSpecs) {
+    const m = makeTransform(b.x, b.y, b.z, b.ry, 1.0, 1.0, 1.0);
+    if (b.team === 'ally') {
+      bannerAllyMatrices.push(m);
+    } else {
+      bannerEnemyMatrices.push(m);
+    }
+  }
+
+  // =========================================================================
+  // 8. ADD ALL 10 GPU-INSTANCED SCULPTED PBR KITS (Only 10 Draw Calls Total!)
+  // =========================================================================
+  group.add(
+    createSculptedInstances(envModels.gothicArch, archMatrices, 'SculptedGothicArches', {
+      castShadow: false,
+      receiveShadow: true,
+    }),
+    createSculptedInstances(envModels.brazierPillar, pillarMatrices, 'SculptedBrazierPillars', {
+      castShadow: true,
+      receiveShadow: true,
+    }),
+    createSculptedInstances(envModels.balustrade, balustradeMatrices, 'SculptedBalustrades', {
+      castShadow: false,
+      receiveShadow: true,
+    }),
+    createSculptedInstances(envModels.cathedralSpire, spireMatrices, 'SculptedCathedralSpires', {
+      castShadow: false,
+      receiveShadow: false,
+    }),
+    createSculptedInstances(envModels.cypressUrn, cypressMatrices, 'SculptedCypressUrns', {
+      castShadow: false,
+      receiveShadow: true,
+    }),
+    createSculptedInstances(envModels.ivyDrape, ivyMatrices, 'SculptedIvyDrapes', {
+      castShadow: false,
+      receiveShadow: true,
+    }),
+    createSculptedInstances(envModels.bannerAlly, bannerAllyMatrices, 'SculptedBannersAlly', {
+      castShadow: false,
+      receiveShadow: true,
+    }),
+    createSculptedInstances(envModels.bannerEnemy, bannerEnemyMatrices, 'SculptedBannersEnemy', {
+      castShadow: false,
+      receiveShadow: true,
+    }),
+    createSculptedInstances(envModels.wallSconce, sconceMatrices, 'SculptedWallSconces', {
+      castShadow: false,
+      receiveShadow: false,
+    }),
+    createSculptedInstances(envModels.guardianStatue, statueMatrices, 'SculptedGuardianStatues', {
+      castShadow: false,
+      receiveShadow: true,
+    })
+  );
+
+  // =========================================================================
+  // 9. MERGE ULTRA-LOW-POLY STRUCTURAL STONE, RECESSED ALCOVES & GILT CORNICE
+  //    (Casts crisp directional Gothic architecture shadows with minimal tris!)
   // =========================================================================
   const stoneMerged = mergeGeometries(stoneParts, false);
   const stoneMesh = new THREE.Mesh(stoneMerged, materials.citadelSandstone);
@@ -1002,16 +799,8 @@ export function buildCitadelArena(materials: PBRMaterialPack): CitadelArena {
   stoneMesh.receiveShadow = true;
   group.add(stoneMesh);
 
-  const distantMerged = mergeGeometries(distantStoneParts, false);
-  const distantMesh = new THREE.Mesh(distantMerged, materials.citadelSandstone);
-  distantMesh.castShadow = false;
-  distantMesh.receiveShadow = false;
-  group.add(distantMesh);
-  distantStoneParts.forEach((g) => g.dispose());
-
-  // Slightly darkened weathered interior sandstone for deep shadowy cloister alcoves!
   const alcoveMat = materials.citadelSandstone.clone();
-  alcoveMat.color = new THREE.Color(0x6c5e4e);
+  alcoveMat.color = new THREE.Color(0x5b4e40);
   alcoveMat.roughness = 0.96;
   const alcoveMerged = mergeGeometries(darkAlcoveParts, false);
   const alcoveMesh = new THREE.Mesh(alcoveMerged, alcoveMat);
@@ -1025,28 +814,12 @@ export function buildCitadelArena(materials: PBRMaterialPack): CitadelArena {
   goldMesh.receiveShadow = true;
   group.add(goldMesh);
 
-  const emberMerged = mergeGeometries(emberParts, false);
-  const emberMesh = new THREE.Mesh(emberMerged, materials.brazierEmber);
-  group.add(emberMesh);
-
-  const windFoliage = createWindFoliageMaterial(materials.foliageMaterial);
-  const foliageMerged = mergeGeometries(foliageParts, false);
-  const foliageMesh = new THREE.Mesh(foliageMerged, windFoliage.mat);
-  foliageMesh.castShadow = false;
-  foliageMesh.receiveShadow = true;
-  group.add(foliageMesh);
-
-  // Dispose temporary geometry arrays
   stoneParts.forEach((g) => g.dispose());
   darkAlcoveParts.forEach((g) => g.dispose());
   goldParts.forEach((g) => g.dispose());
-  emberParts.forEach((g) => g.dispose());
-  foliageParts.forEach((g) => g.dispose());
-  balusterTemplate.dispose();
-  urnTemplate.dispose();
 
   // =========================================================================
-  // 8. VOLUMETRIC GOLDEN-HOUR SUNBEAM GOD-RAY SHAFTS
+  // 10. VOLUMETRIC GOLDEN-HOUR SUNBEAM GOD-RAY SHAFTS
   // =========================================================================
   const sunbeamMat = createSunbeamMaterial();
   const sunbeamSpecs: [number, number, number, number, number][] = [
@@ -1059,43 +832,13 @@ export function buildCitadelArena(materials: PBRMaterialPack): CitadelArena {
     const beamGeo = new THREE.PlaneGeometry(bw, bh);
     const beam = new THREE.Mesh(beamGeo, sunbeamMat);
     beam.position.set(bx, by, bz);
-    // Align beam slant parallel to the golden-hour key sunlight vector!
     beam.rotation.set(0.32, -0.62, -0.48);
     beam.renderOrder = 7;
     group.add(beam);
   }
 
   // =========================================================================
-  // 9. RIPPLING HERALDIC BANNERS ON WROUGHT-GOLD STANDARDS
-  // =========================================================================
-  const allyBannerAnim = createBannerMaterial(materials.bannerAlly);
-  const enemyBannerAnim = createBannerMaterial(materials.bannerEnemy);
-
-  const bannerGeo = new THREE.PlaneGeometry(1.48, 4.4, 4, 14);
-  const bannerSpecs: { x: number; y: number; z: number; ry: number; team: 'ally' | 'enemy' }[] = [
-    { x: -5.2, y: 7.4, z: 18.2, ry: Math.PI, team: 'ally' },
-    { x: 5.2, y: 7.4, z: 18.2, ry: Math.PI, team: 'ally' },
-    { x: -14.1, y: 6.4, z: 5.6, ry: Math.PI * 0.5, team: 'ally' },
-    { x: 14.1, y: 6.4, z: 5.6, ry: -Math.PI * 0.5, team: 'ally' },
-    { x: -5.2, y: 7.4, z: -18.2, ry: 0, team: 'enemy' },
-    { x: 5.2, y: 7.4, z: -18.2, ry: 0, team: 'enemy' },
-    { x: -14.1, y: 6.4, z: -5.6, ry: Math.PI * 0.5, team: 'enemy' },
-    { x: 14.1, y: 6.4, z: -5.6, ry: -Math.PI * 0.5, team: 'enemy' },
-  ];
-
-  for (const b of bannerSpecs) {
-    const mesh = new THREE.Mesh(
-      bannerGeo,
-      b.team === 'ally' ? allyBannerAnim.mat : enemyBannerAnim.mat
-    );
-    mesh.position.set(b.x, b.y, b.z);
-    mesh.rotation.y = b.ry;
-    mesh.castShadow = true;
-    group.add(mesh);
-  }
-
-  // =========================================================================
-  // 10. BVH ACCELERATED COLLISION MESH (Invisible, Zero Draw Calls!)
+  // 11. BVH ACCELERATED COLLISION MESH (Invisible, Zero Draw Calls!)
   // =========================================================================
   const mergedColliderGeo = mergeGeometries(colliderParts, false);
   colliderParts.forEach((g) => g.dispose());
@@ -1122,9 +865,7 @@ export function buildCitadelArena(materials: PBRMaterialPack): CitadelArena {
   const tmpColor = new THREE.Color();
 
   const update = (timeSec: number, captureOwner: TeamId, captureProgress: number) => {
-    allyBannerAnim.uniforms.uTime.value = timeSec;
-    enemyBannerAnim.uniforms.uTime.value = timeSec;
-    windFoliage.uniforms.uTime.value = timeSec;
+    envModels.windUniforms.uTime.value = timeSec;
     sunbeamMat.uniforms.uTime.value = timeSec;
 
     if (captureOwner === 'ally' || captureProgress > 8) {

@@ -152,6 +152,16 @@ async function captureSuite({ url, outDir }) {
       window.__AAA_DEBUG_CAMERA__.triggerShowcaseCast('rmb');
     });
 
+    // 7. Sunlit Citadel Grand Environment Vista (North Gothic Cloister, Winged Guardians, Pillars, Spires)
+    await grabShot('env_portal_statues', () => {
+      window.__AAA_DEBUG_CAMERA__.setPose([0, 4.2, 5.5], [0, 3.6, -18.5], 'env_vista');
+    });
+
+    // 8. Architectural Detail Close-Up (Winged Guardian Statue, Fluted Brazier Pillar, Archway, Cypress & Balustrade)
+    await grabShot('env_cloister_closeup', () => {
+      window.__AAA_DEBUG_CAMERA__.setPose([1.6, 2.5, -10.8], [6.4, 2.4, -17.2], 'env_close');
+    });
+
     const allSanityPassed = captures.every((c) => c.sanityPass) && consoleErrors.length === 0;
     const manifest = {
       timestamp: new Date().toISOString(),
