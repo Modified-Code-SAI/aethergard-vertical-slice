@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import './styles/hud.css';
 import { SpatialSoundEngine } from './audio/soundEngine';
-import { preloadHeroModels } from './characters/heroRig';
+import { BONE, preloadHeroModels } from './characters/heroRig';
+import { measureHingeFlexionX, measureTwistY } from './characters/jointConstraints';
 import { InputManager } from './engine/input';
 import { createAAARenderer } from './engine/renderer';
 import { AIDirector } from './gameplay/aiDirector';
@@ -38,6 +39,9 @@ declare global {
       getPhysicsTelemetry: () => {
         rapierWasmActive: boolean;
         dynamicBodyCount: number;
+        boneCount: number;
+        locoState: string;
+        stridePhase: number;
         playerPos: [number, number, number];
         playerAimYaw: number;
         playerRootYaw: number;
@@ -45,9 +49,20 @@ declare global {
         playerTurningInPlace: boolean;
         leftFootY: number;
         rightFootY: number;
+        leftFootWorld: [number, number, number];
+        rightFootWorld: [number, number, number];
+        leftFootStance: number;
+        rightFootStance: number;
         leftFootLocked: boolean;
         rightFootLocked: boolean;
         pelvisDrop: number;
+        kneeAngleL: number;
+        kneeAngleR: number;
+        elbowAngleL: number;
+        elbowAngleR: number;
+        upperArmAngleR: number;
+        cumulativeSpineYaw: number;
+        twistMagSum: number;
         minClothClearance: number;
         heelStrikesCount: number;
         ragdoll: ReturnType<CombatSystem['ragdolls']['getTelemetry']>;
@@ -357,24 +372,68 @@ async function bootAethergard(): Promise<void> {
       }
       physicsDebug.update(combat.champions, physics);
     },
-    getPhysicsTelemetry: () => ({
-      rapierWasmActive: physics.world !== null,
-      dynamicBodyCount: physics.getDynamicBodyCount(),
-      playerPos: [player.body.position.x, player.body.position.y, player.body.position.z],
-      playerAimYaw: player.yaw,
-      playerRootYaw: player.resolvedRootYaw,
-      playerAimYawDelta: player.aimYawDelta,
-      playerTurningInPlace: player.isTurningInPlace,
-      leftFootY: player.footIK.lastResult.leftFootWorld.y,
-      rightFootY: player.footIK.lastResult.rightFootWorld.y,
-      leftFootLocked: player.footIK.lastResult.leftLocked,
-      rightFootLocked: player.footIK.lastResult.rightLocked,
-      pelvisDrop: player.footIK.lastResult.pelvisDrop,
-      minClothClearance: player.springs.minCapsuleClearance,
-      heelStrikesCount: playerHeelStrikeCount,
-      ragdoll: combat.ragdolls.getTelemetry(),
-      props: combat.dynamicProps.getStats(),
-    }),
+    getPhysicsTelemetry: () => {
+      const b = player.rig.bones;
+      const twistIndices = [
+        BONE.UPPERARM_TWIST_L,
+        BONE.LOWERARM_TWIST_L,
+        BONE.UPPERARM_TWIST_R,
+        BONE.LOWERARM_TWIST_R,
+        BONE.THIGH_TWIST_L,
+        BONE.THIGH_TWIST_R,
+      ];
+      let twistMagSum = 0;
+      for (const ti of twistIndices) {
+        if (b[ti]) {
+          twistMagSum += 2 * Math.acos(Math.min(1, Math.abs(b[ti].quaternion.w)));
+        }
+      }
+      const spineYaw =
+        measureTwistY(b[BONE.SPINE_1].quaternion) +
+        measureTwistY(b[BONE.SPINE_2].quaternion) +
+        measureTwistY(b[BONE.SPINE_3].quaternion);
+
+      return {
+        rapierWasmActive: physics.world !== null,
+        dynamicBodyCount: physics.getDynamicBodyCount(),
+        boneCount: b.length,
+        locoState: player.locoState,
+        stridePhase: player.stridePhase,
+        playerPos: [player.body.position.x, player.body.position.y, player.body.position.z],
+        playerAimYaw: player.yaw,
+        playerRootYaw: player.resolvedRootYaw,
+        playerAimYawDelta: player.aimYawDelta,
+        playerTurningInPlace: player.isTurningInPlace,
+        leftFootY: player.footIK.lastResult.leftFootWorld.y,
+        rightFootY: player.footIK.lastResult.rightFootWorld.y,
+        leftFootWorld: [
+          player.footIK.lastResult.leftFootWorld.x,
+          player.footIK.lastResult.leftFootWorld.y,
+          player.footIK.lastResult.leftFootWorld.z,
+        ],
+        rightFootWorld: [
+          player.footIK.lastResult.rightFootWorld.x,
+          player.footIK.lastResult.rightFootWorld.y,
+          player.footIK.lastResult.rightFootWorld.z,
+        ],
+        leftFootStance: player.leftFootStance,
+        rightFootStance: player.rightFootStance,
+        leftFootLocked: player.footIK.lastResult.leftLocked,
+        rightFootLocked: player.footIK.lastResult.rightLocked,
+        pelvisDrop: player.footIK.lastResult.pelvisDrop,
+        kneeAngleL: measureHingeFlexionX(b[BONE.CALF_L].quaternion),
+        kneeAngleR: measureHingeFlexionX(b[BONE.CALF_R].quaternion),
+        elbowAngleL: measureHingeFlexionX(b[BONE.LOWERARM_L].quaternion),
+        elbowAngleR: measureHingeFlexionX(b[BONE.LOWERARM_R].quaternion),
+        upperArmAngleR: measureHingeFlexionX(b[BONE.UPPERARM_R].quaternion),
+        cumulativeSpineYaw: spineYaw,
+        twistMagSum,
+        minClothClearance: player.springs.minCapsuleClearance,
+        heelStrikesCount: playerHeelStrikeCount,
+        ragdoll: combat.ragdolls.getTelemetry(),
+        props: combat.dynamicProps.getStats(),
+      };
+    },
   };
 
   window.addEventListener('resize', () => gfx.resize());
@@ -444,7 +503,7 @@ async function bootAethergard(): Promise<void> {
         }
       }
 
-      // Realistic directional movement scaling: 100% forward, ~86% strafe, ~72% backpedal
+      // Realistic directional movement scaling: 100% forward, ~86% strafe, ~72% backpedal + optional Alt slow-walk!
       let dirSpeedScale = 1.0;
       if (input.state.forward < 0) {
         dirSpeedScale = player.config.backpedalScale;
@@ -454,17 +513,26 @@ async function bootAethergard(): Promise<void> {
         dirSpeedScale = 0.5 * (1.0 + player.config.strafeScale);
       }
 
+      const walkScale = input.state.walk ? 0.29 : 1.0;
       const sprintMult =
-        input.state.sprint && input.state.forward > 0 && !player.shieldActive && !player.activeAbility
+        !input.state.walk &&
+        input.state.sprint &&
+        input.state.forward > 0 &&
+        !player.shieldActive &&
+        !player.activeAbility
           ? player.config.sprintMultiplier
           : 1.0;
       const speedCap =
-        player.config.moveSpeed * dirSpeedScale * sprintMult * (player.shieldActive ? 0.65 : 1.0);
+        player.config.moveSpeed * dirSpeedScale * walkScale * sprintMult * (player.shieldActive ? 0.65 : 1.0);
+
+      player.wishDirX = player.dashTimer > 0 ? player.dashDir.x : wishX;
+      player.wishDirZ = player.dashTimer > 0 ? player.dashDir.z : wishZ;
+      player.isWalking = input.state.walk;
 
       const moveRes = physics.stepAgent(
         player.body,
-        player.dashTimer > 0 ? player.dashDir.x : wishX,
-        player.dashTimer > 0 ? player.dashDir.z : wishZ,
+        player.wishDirX,
+        player.wishDirZ,
         player.dashTimer > 0 ? 23.5 : speedCap,
         input.state.jumpQueued && !inspectMode,
         player.config.jumpSpeed,
@@ -567,7 +635,7 @@ async function bootAethergard(): Promise<void> {
       : 1;
     const abilityProgress = champ.activeAbility ? champ.abilityElapsed / Math.max(0.01, activeDur) : 0;
 
-    // Layer 1: Quaternion Inertialized 8-Way Locomotion, Turn-in-Place, Lean/Banking & 10-Ability Choreography
+    // Layer 1: v5.0 Biomechanical 33-Bone Gait, Start/Stop/Pivot, 2-Step Turn-in-Place & C1 Inertializer!
     const animOut = champ.anim.update(champ.rig, {
       dt: frameDt,
       timeSec: simTime,
@@ -578,6 +646,9 @@ async function bootAethergard(): Promise<void> {
       worldVz: champ.body.velocity.z,
       worldAx: champ.body.acceleration.x,
       worldAz: champ.body.acceleration.z,
+      wishDirX: champ.wishDirX,
+      wishDirZ: champ.wishDirZ,
+      isWalking: champ.isWalking,
       maxSpeed: champ.config.moveSpeed,
       grounded: champ.body.grounded,
       aimYaw: champ.yaw,
@@ -596,9 +667,13 @@ async function bootAethergard(): Promise<void> {
     champ.resolvedRootYaw = animOut.resolvedRootYaw;
     champ.aimYawDelta = animOut.aimYawDelta;
     champ.isTurningInPlace = animOut.isTurningInPlace;
+    champ.stridePhase = animOut.stridePhase;
+    champ.locoState = animOut.locoState;
+    champ.leftFootStance = animOut.leftFootStance;
+    champ.rightFootStance = animOut.rightFootStance;
     champ.rig.rootGroup.rotation.y = animOut.resolvedRootYaw;
 
-    // Layer 2: True 3D Two-Bone Pole-Vector Foot IK with Anti-Skate Foot-Locking & Exact Heel-Strike Events!
+    // Layer 2: True 3D Two-Bone Pole-Vector Foot IK with Roll Preservation & Soft-Leash Foot Locking!
     if (champ.alive) {
       const ikRes = champ.footIK.solve(
         champ.rig,
@@ -612,6 +687,8 @@ async function bootAethergard(): Promise<void> {
           moveSpeedNorm: animOut.moveSpeedNorm,
           isTurningInPlace: animOut.isTurningInPlace,
           isDashing: champ.dashTimer > 0,
+          leftFootFlat: animOut.leftFootFlat,
+          rightFootFlat: animOut.rightFootFlat,
         }
       );
       if (ikRes.leftHeelStrike) {
@@ -633,7 +710,7 @@ async function bootAethergard(): Promise<void> {
     const localVx = vxWorld * cosR - vzWorld * sinR;
     const yawRate = (champ.yaw - champ.prevYaw) / Math.max(frameDt, 0.008);
 
-    // Layer 3: World-Space Verlet/PBD Cloth with 4 Live Body Capsules, Force Fields & Secondary Gear Sway
+    // Layer 3: World-Space Verlet/PBD Cloth with 6 Live Body Capsules (Torso/Pelvis/Thighs/Calves) & Force Fields
     const gearSway = champ.springs.update(
       champ.rig,
       frameDt,
@@ -651,7 +728,7 @@ async function bootAethergard(): Promise<void> {
       }
     );
 
-    // Layer 4: Physics-Lagged Arcane Crystals / Astrolabe Halo / Feathered Pauldron Wings
+    // Layer 4: Physics-Lagged Arcane Crystals / Astrolabe Halo / Clavicle-Mounted Pauldron Wings
     champ.rig.updateAccents(simTime, animOut.isCasting, champ.shieldActive, gearSway);
 
     // Layer 5: Velocity-Gated Weapon Blade / Staff Ribbon Trail
@@ -701,7 +778,7 @@ async function bootAethergard(): Promise<void> {
     // Update opt-in P-key Physics & IK Debug Visualizer (0 draw calls when disabled)
     physicsDebug.update(combat.champions, physics);
 
-    // Update OTS / Inspect / Debug Camera with grounded stride bob & subtle strafe banking
+    // Update OTS / Inspect / Debug Camera with 1:1 displacement-locked stride bob & subtle strafe banking
     const playerRenderPos = new THREE.Vector3().lerpVectors(
       player.body.prevPosition,
       player.body.position,
@@ -733,6 +810,7 @@ async function bootAethergard(): Promise<void> {
         maxSpeed: player.config.moveSpeed,
         localStrafeVel: playerRightVel,
         grounded: player.body.grounded,
+        stridePhase: player.stridePhase,
       }
     );
 

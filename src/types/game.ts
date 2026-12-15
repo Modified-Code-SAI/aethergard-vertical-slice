@@ -47,6 +47,7 @@ export interface InputState {
   right: number; // -1..1
   jumpQueued: boolean;
   sprint: boolean;
+  walk: boolean;
   lmb: boolean;
   rmb: boolean;
   q: boolean;

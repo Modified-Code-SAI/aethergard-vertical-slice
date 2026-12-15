@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { BONE, HeroVisualRig } from './heroRig';
+import { updateAnatomicalTwistBones } from './jointConstraints';
 
 const DOWN = new THREE.Vector3(0, -1, 0);
 const UP = new THREE.Vector3(0, 1, 0);
@@ -28,16 +29,13 @@ export interface FootIKResult {
 }
 
 /**
- * AAA 3D Analytical Two-Bone Pole-Vector Foot Placement IK Solver
- * with World-Space Anti-Skate Foot-Locking & Exact Heel-Strike Event Emission.
- *
- * Every grounded frame:
- * 1. Raycasts arena BVH directly beneath left & right ankles (stairs, dais rings, flagstones).
- * 2. Detects exact gait heel-strike transitions -> emits leftHeelStrike / rightHeelStrike for 1:1 synced Foley!
- * 3. Pins stance boots in 3D world space (Anti-Skate Foot-Locking) with safe reach release on dashes/blinks.
- * 4. Lowers pelvis smoothly toward min(deltaL, deltaR) so legs never hyper-extend on staircases.
- * 5. Solves true 3D Law-of-Cosines Hip -> Knee (with forward anatomical Pole Vector) -> Ankle quaternions!
- * 6. Aligns ankle pitch & roll to exact BVH triangle surface normals so soles sit flat on every stair tread.
+ * AAA 3D Analytical Two-Bone Pole-Vector Foot Placement IK Solver (v5.0):
+ * - Zero per-frame heap allocations (100% preallocated scratch vectors/quaternions!)
+ * - Soft-leash anti-skate world-space foot locking (eliminates sudden drift-teleport pops!)
+ * - Calibrated directly to each hero GLB's measured soleHeight (`rig.soleHeight`)
+ * - Strict anatomical knee flexion clamp [3 deg, 142 deg] + post-IK `thigh_twist` sync
+ * - Preserves animated heel-strike dorsiflexion, toe-off plantarflexion & natural foot turnout
+ *   by composing terrain slope normal delta additively instead of flattening boots dead horizontal!
  */
 export class AnalyticalFootIK {
   private readonly raycaster = new THREE.Raycaster();
@@ -91,6 +89,10 @@ export class AnalyticalFootIK {
   private readonly rawNormalR = new THREE.Vector3(0, 1, 0);
   private readonly rootFwd = new THREE.Vector3(0, 0, 1);
   private readonly rootLeft = new THREE.Vector3(1, 0, 0);
+  private readonly tmpH = new THREE.Vector3();
+  private readonly tmpK0 = new THREE.Vector3();
+  private readonly tmpA0 = new THREE.Vector3();
+  private readonly tmpDesiredAnkle = new THREE.Vector3();
   private readonly tmpVec1 = new THREE.Vector3();
   private readonly tmpVec2 = new THREE.Vector3();
   private readonly tmpPole = new THREE.Vector3();
@@ -98,12 +100,20 @@ export class AnalyticalFootIK {
   private readonly tmpKneeTarget = new THREE.Vector3();
   private readonly tmpCurDir = new THREE.Vector3();
   private readonly tmpTgtDir = new THREE.Vector3();
-  private readonly tmpLocalNormal = new THREE.Vector3();
+  private readonly tmpSlopeQuat = new THREE.Quaternion();
   private readonly tmpQuatDelta = new THREE.Quaternion();
   private readonly tmpQuatWorld = new THREE.Quaternion();
   private readonly tmpQuatParent = new THREE.Quaternion();
   private readonly tmpQuatLocal = new THREE.Quaternion();
-  private readonly tmpInvRootQuat = new THREE.Quaternion();
+  private readonly tmpTargetFootWorld = new THREE.Quaternion();
+  private readonly tmpFlatFootWorld = new THREE.Quaternion();
+  private readonly tmpCalfEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+  private readonly tmpBasisX = new THREE.Vector3();
+  private readonly tmpBasisY = new THREE.Vector3();
+  private readonly tmpBasisZ = new THREE.Vector3();
+  private readonly tmpBasisMat = new THREE.Matrix4();
+  private readonly tmpKneeQuat = new THREE.Quaternion();
+  private readonly axisX = new THREE.Vector3(1, 0, 0);
 
   constructor() {
     (this.raycaster as THREE.Raycaster & { firstHitOnly?: boolean }).firstHitOnly = true;
@@ -131,6 +141,8 @@ export class AnalyticalFootIK {
       moveSpeedNorm?: number;
       isTurningInPlace?: boolean;
       isDashing?: boolean;
+      leftFootFlat?: number;
+      rightFootFlat?: number;
     }
   ): FootIKResult {
     const bones = rig.bones;
@@ -140,6 +152,8 @@ export class AnalyticalFootIK {
     const moveSpeedNorm = opts?.moveSpeedNorm ?? 0;
     const isTurning = opts?.isTurningInPlace ?? false;
     const isDashing = opts?.isDashing ?? false;
+    const flatL = opts?.leftFootFlat ?? stanceL;
+    const flatR = opts?.rightFootFlat ?? stanceR;
 
     this.lastResult.leftHeelStrike = false;
     this.lastResult.rightHeelStrike = false;
@@ -176,8 +190,9 @@ export class AnalyticalFootIK {
     bones[BONE.FOOT_R].getWorldPosition(this.footWorldR);
 
     const rootY = rig.rootGroup.position.y;
-    const soleHeight = 0.085;
+    const soleHeight = rig.soleHeight || 0.085;
     const maxProbe = rig.hipHeight + 0.65;
+    const maxLegReach = rig.upperLegLen + rig.lowerLegLen;
 
     const probeFoot = (
       footPos: THREE.Vector3,
@@ -208,20 +223,21 @@ export class AnalyticalFootIK {
     const updateLock = (
       state: FootLockState,
       stance: number,
+      hipPos: THREE.Vector3,
       animFoot: THREE.Vector3,
       hit: { hitY: number; deltaY: number } | null,
       rawNormal: THREE.Vector3
     ): boolean => {
       let heelStrike = false;
-      const allowStepEvent = moveSpeedNorm > 0.14 || isTurning;
+      const allowStepEvent = moveSpeedNorm > 0.08 || isTurning;
+      const lockEnter = 0.68;
 
-      // Heel-strike transition detection (synced 1:1 to animation stance phase!)
       if (
         allowStepEvent &&
         !isDashing &&
-        state.prevStance < 0.72 &&
-        stance >= 0.72 &&
-        timeSec - state.lastStrikeTime > 0.19
+        state.prevStance < lockEnter &&
+        stance >= lockEnter &&
+        timeSec - state.lastStrikeTime > 0.17
       ) {
         heelStrike = true;
         state.lastStrikeTime = timeSec;
@@ -234,31 +250,50 @@ export class AnalyticalFootIK {
         return heelStrike;
       }
 
-      if (stance >= 0.72) {
+      if (stance >= lockEnter) {
         if (!state.locked) {
           state.locked = true;
           state.lockPos.set(animFoot.x, hit.hitY + soleHeight, animFoot.z);
           state.lockNormal.copy(rawNormal);
+          state.lockBlend = 1.0;
         } else {
-          // Release immediately if rapid sprint/knockback/teleport pulled hero away from lock point
+          const distFromHip = hipPos.distanceTo(state.lockPos);
           const horizDrift = Math.hypot(animFoot.x - state.lockPos.x, animFoot.z - state.lockPos.z);
           const vertDrift = Math.abs(hit.hitY + soleHeight - state.lockPos.y);
-          if (horizDrift > 0.36 || vertDrift > 0.42) {
+          if (vertDrift > 0.40 || horizDrift > 0.85) {
             state.lockPos.set(animFoot.x, hit.hitY + soleHeight, animFoot.z);
             state.lockNormal.copy(rawNormal);
+          } else if (distFromHip > maxLegReach * 1.04) {
+            const over = THREE.MathUtils.clamp((distFromHip - maxLegReach * 1.04) / 0.14, 0, 1);
+            state.lockBlend = THREE.MathUtils.lerp(state.lockBlend, 1 - over, 1 - Math.exp(-26 * safeDt));
+            return heelStrike;
           }
+          state.lockBlend = THREE.MathUtils.lerp(state.lockBlend, 1, 1 - Math.exp(-36 * safeDt));
         }
-        state.lockBlend = THREE.MathUtils.lerp(state.lockBlend, 1, 1 - Math.exp(-26 * safeDt));
       } else {
         state.locked = false;
-        state.lockBlend = THREE.MathUtils.lerp(state.lockBlend, 0, 1 - Math.exp(-22 * safeDt));
+        state.lockBlend = THREE.MathUtils.lerp(state.lockBlend, 0, 1 - Math.exp(-26 * safeDt));
       }
 
       return heelStrike;
     };
 
-    this.lastResult.leftHeelStrike = updateLock(this.lockL, stanceL, this.footWorldL, hitL, this.rawNormalL);
-    this.lastResult.rightHeelStrike = updateLock(this.lockR, stanceR, this.footWorldR, hitR, this.rawNormalR);
+    this.lastResult.leftHeelStrike = updateLock(
+      this.lockL,
+      stanceL,
+      this.hipWorldL,
+      this.footWorldL,
+      hitL,
+      this.rawNormalL
+    );
+    this.lastResult.rightHeelStrike = updateLock(
+      this.lockR,
+      stanceR,
+      this.hipWorldR,
+      this.footWorldR,
+      hitR,
+      this.rawNormalR
+    );
 
     const targetDropL = hitL ? hitL.deltaY * Math.max(stanceL, 0.25) : 0;
     const targetDropR = hitR ? hitR.deltaY * Math.max(stanceR, 0.25) : 0;
@@ -268,12 +303,25 @@ export class AnalyticalFootIK {
     this.smoothedNormalL.lerp(this.rawNormalL, smooth).normalize();
     this.smoothedNormalR.lerp(this.rawNormalR, smooth).normalize();
 
-    // Lower pelvis to lowest supporting step so neither leg hyper-extends on staircases!
-    const desiredPelvisOffset = Math.min(this.smoothedDropL, this.smoothedDropR);
+    // Reach-preserving athletic pelvis sag: if either locked stance boot is wide horizontally
+    // (during fast runs or lateral strafes), lower pelvis smoothly so the leg reaches the pinned sole!
+    const computeReachSag = (hipPos: THREE.Vector3, lockState: FootLockState): number => {
+      if (!lockState.locked || lockState.lockBlend < 0.2) return 0;
+      const dxz = Math.hypot(lockState.lockPos.x - hipPos.x, lockState.lockPos.z - hipPos.z);
+      const safeReach = maxLegReach * 0.985;
+      if (dxz >= safeReach * 0.88) return -0.14;
+      const maxVert = Math.sqrt(Math.max(0.05, safeReach * safeReach - dxz * dxz));
+      const curVert = hipPos.y - lockState.lockPos.y;
+      return curVert > maxVert ? THREE.MathUtils.clamp(maxVert - curVert, -0.14, 0) * lockState.lockBlend : 0;
+    };
+    const reachSag = Math.min(computeReachSag(this.hipWorldL, this.lockL), computeReachSag(this.hipWorldR, this.lockR));
+
+    // Lower pelvis to lowest supporting step + athletic stride reach sag!
+    const desiredPelvisOffset = Math.min(this.smoothedDropL, this.smoothedDropR) + reachSag;
     this.smoothedPelvisDrop = THREE.MathUtils.lerp(
       this.smoothedPelvisDrop,
-      THREE.MathUtils.clamp(desiredPelvisOffset, -0.36, 0.05),
-      smooth
+      THREE.MathUtils.clamp(desiredPelvisOffset, -0.38, 0.05),
+      1 - Math.exp(-26 * safeDt)
     );
     bones[BONE.PELVIS].position.y += this.smoothedPelvisDrop;
     rig.rootGroup.updateMatrixWorld(true);
@@ -286,10 +334,11 @@ export class AnalyticalFootIK {
       thighIdx: number,
       calfIdx: number,
       footIdx: number,
-      sideSign: number, // +1 left, -1 right
+      sideSign: number,
       hit: { hitY: number; deltaY: number } | null,
       lockState: FootLockState,
       stance: number,
+      flatWeight: number,
       surfNormal: THREE.Vector3,
       outTarget: THREE.Vector3
     ) => {
@@ -297,56 +346,54 @@ export class AnalyticalFootIK {
       const calfBone = bones[calfIdx];
       const footBone = bones[footIdx];
 
-      const H = new THREE.Vector3();
-      const K0 = new THREE.Vector3();
-      const A0 = new THREE.Vector3();
-      thighBone.getWorldPosition(H);
-      calfBone.getWorldPosition(K0);
-      footBone.getWorldPosition(A0);
+      thighBone.getWorldPosition(this.tmpH);
+      calfBone.getWorldPosition(this.tmpK0);
+      footBone.getWorldPosition(this.tmpA0);
 
-      // Desired 3D ankle world position: combines BVH stair surface height + Anti-Skate World Foot Lock!
-      const desiredAnkle = A0.clone();
+      // Desired 3D ankle world position: combines BVH stair surface height + World Foot Lock!
+      this.tmpDesiredAnkle.copy(this.tmpA0);
       if (hit) {
         const surfaceAnkleY = hit.hitY + soleHeight;
-        // Blend cleanly toward exact surface height while grounded in stance, keeping swing foot clear of steps
-        const verticalBlend = THREE.MathUtils.clamp(stance * 1.15, 0, 1);
-        desiredAnkle.y = THREE.MathUtils.lerp(A0.y, Math.max(surfaceAnkleY, A0.y - 0.34), verticalBlend);
-        // Never allow boot to sink below stairs/floor!
-        if (desiredAnkle.y < surfaceAnkleY) {
-          desiredAnkle.y = surfaceAnkleY;
+        const verticalBlend = THREE.MathUtils.clamp(stance * 1.25, 0, 1);
+        this.tmpDesiredAnkle.y = THREE.MathUtils.lerp(
+          this.tmpA0.y,
+          Math.max(surfaceAnkleY, this.tmpA0.y - 0.34),
+          verticalBlend
+        );
+        if (this.tmpDesiredAnkle.y < surfaceAnkleY) {
+          this.tmpDesiredAnkle.y = surfaceAnkleY;
         }
       }
       if (lockState.lockBlend > 0.02) {
-        const lockWeight = lockState.lockBlend * (moveSpeedNorm > 0.05 || isTurning ? 0.78 : 0.92);
-        desiredAnkle.x = THREE.MathUtils.lerp(desiredAnkle.x, lockState.lockPos.x, lockWeight);
-        desiredAnkle.z = THREE.MathUtils.lerp(desiredAnkle.z, lockState.lockPos.z, lockWeight);
-        desiredAnkle.y = THREE.MathUtils.lerp(desiredAnkle.y, lockState.lockPos.y, lockWeight * 0.85);
+        const lockWeight = lockState.lockBlend * 0.99;
+        this.tmpDesiredAnkle.x = THREE.MathUtils.lerp(this.tmpDesiredAnkle.x, lockState.lockPos.x, lockWeight);
+        this.tmpDesiredAnkle.z = THREE.MathUtils.lerp(this.tmpDesiredAnkle.z, lockState.lockPos.z, lockWeight);
+        this.tmpDesiredAnkle.y = THREE.MathUtils.lerp(this.tmpDesiredAnkle.y, lockState.lockPos.y, lockWeight * 0.96);
       }
 
-      outTarget.copy(desiredAnkle);
+      outTarget.copy(this.tmpDesiredAnkle);
 
-      const L1 = Math.max(0.22, K0.distanceTo(H));
-      const L2 = Math.max(0.22, A0.distanceTo(K0));
-      const minReach = Math.abs(L1 - L2) + 0.05;
-      const maxReach = L1 + L2 - 0.012;
+      const L1 = Math.max(0.24, this.tmpK0.distanceTo(this.tmpH));
+      const L2 = Math.max(0.24, this.tmpA0.distanceTo(this.tmpK0));
+      // Strict anatomical reach bounds: guarantees knee flexion stays inside [~5 deg, ~142 deg]!
+      const minReach = Math.sqrt(Math.max(0.04, L1 * L1 + L2 * L2 - 2 * L1 * L2 * Math.cos(Math.PI - 2.46)));
+      const maxReach = Math.sqrt(L1 * L1 + L2 * L2 - 2 * L1 * L2 * Math.cos(Math.PI - 0.09));
 
-      const toTarget = this.tmpVec1.copy(desiredAnkle).sub(H);
+      const toTarget = this.tmpVec1.copy(this.tmpDesiredAnkle).sub(this.tmpH);
       const rawDist = toTarget.length();
       if (rawDist < 0.05) return;
 
       const d = THREE.MathUtils.clamp(rawDist, minReach, maxReach);
       const u = toTarget.divideScalar(rawDist);
 
-      // Only solve 3D IK when ankle meaningfully deviates from animated pose (> 6 mm)
-      const poseErr = A0.distanceTo(desiredAnkle);
-      const ikWeight = THREE.MathUtils.clamp(stance * 1.12, 0.15, 1.0);
-      if (poseErr > 0.006 && ikWeight > 0.05) {
-        // Forward anatomical knee pole vector (+Z hero forward with natural 8 deg outward knee splay)
+      const poseErr = this.tmpA0.distanceTo(this.tmpDesiredAnkle);
+      const ikWeight = lockState.locked ? 1.0 : THREE.MathUtils.clamp(stance * 1.25, 0.12, 1.0);
+      if (poseErr > 0.003 && ikWeight > 0.04) {
+        // Forward anatomical knee pole vector (+Z hero forward with natural ~8 deg outward knee splay)
         this.tmpPole
           .copy(this.rootFwd)
           .addScaledVector(this.rootLeft, sideSign * 0.14)
           .normalize();
-        // Project pole orthogonal to Hip->Ankle axis u
         const dotPU = this.tmpPole.dot(u);
         this.tmpPoleOrtho.copy(this.tmpPole).addScaledVector(u, -dotPU);
         if (this.tmpPoleOrtho.lengthSq() < 1e-4) {
@@ -359,60 +406,62 @@ export class AnalyticalFootIK {
         const cosAlpha = THREE.MathUtils.clamp((L1 * L1 + d * d - L2 * L2) / (2 * L1 * d), -1, 1);
         const sinAlpha = Math.sqrt(Math.max(0, 1 - cosAlpha * cosAlpha));
         this.tmpKneeTarget
-          .copy(H)
+          .copy(this.tmpH)
           .addScaledVector(u, L1 * cosAlpha)
           .addScaledVector(this.tmpPoleOrtho, L1 * sinAlpha);
 
-        // 1. Rotate Thigh via world-space shortest-arc swing (zero Euler gimbal ambiguity!)
-        this.tmpCurDir.copy(K0).sub(H).normalize();
-        this.tmpTgtDir.copy(this.tmpKneeTarget).sub(H).normalize();
-        this.tmpQuatDelta.setFromUnitVectors(this.tmpCurDir, this.tmpTgtDir);
+        // 1. Construct exact orthonormal world basis for Thigh aligned to (H -> kneeTarget) & knee pole plane!
+        //    In bind pose: -Y points along femur (H -> K), +Z points forward (knee pole), +X is knee hinge axis!
+        this.tmpTgtDir.copy(this.tmpKneeTarget).sub(this.tmpH).normalize();
+        this.tmpBasisY.copy(this.tmpTgtDir).multiplyScalar(-1); // +Y = K -> H
+        // Hinge axis +X = cross(+Y, poleOrtho) so +Z lies strictly in the knee bending plane!
+        this.tmpBasisX.crossVectors(this.tmpBasisY, this.tmpPoleOrtho);
+        if (this.tmpBasisX.lengthSq() < 1e-5) {
+          this.tmpBasisX.copy(this.rootLeft);
+        } else {
+          this.tmpBasisX.normalize();
+        }
+        this.tmpBasisZ.crossVectors(this.tmpBasisX, this.tmpBasisY).normalize();
+        this.tmpBasisMat.makeBasis(this.tmpBasisX, this.tmpBasisY, this.tmpBasisZ);
+        this.tmpQuatWorld.setFromRotationMatrix(this.tmpBasisMat).normalize();
 
-        thighBone.getWorldQuaternion(this.tmpQuatWorld);
         bones[BONE.PELVIS].getWorldQuaternion(this.tmpQuatParent);
-        this.tmpQuatWorld.premultiply(this.tmpQuatDelta).normalize();
         this.tmpQuatLocal.copy(this.tmpQuatParent).invert().multiply(this.tmpQuatWorld).normalize();
         thighBone.quaternion.slerp(this.tmpQuatLocal, ikWeight).normalize();
         thighBone.updateMatrixWorld(true);
 
-        // 2. Re-sample actual Knee & Ankle world points after thigh solve, then swing Calf to exact ankle!
-        calfBone.getWorldPosition(this.tmpVec2); // K1
-        footBone.getWorldPosition(A0); // A1
-        this.tmpCurDir.copy(A0).sub(this.tmpVec2).normalize();
-        this.tmpTgtDir.copy(desiredAnkle).sub(this.tmpVec2);
-        if (this.tmpTgtDir.lengthSq() > 1e-4) {
-          this.tmpTgtDir.normalize();
-          this.tmpQuatDelta.setFromUnitVectors(this.tmpCurDir, this.tmpTgtDir);
-          calfBone.getWorldQuaternion(this.tmpQuatWorld);
-          thighBone.getWorldQuaternion(this.tmpQuatParent);
-          this.tmpQuatWorld.premultiply(this.tmpQuatDelta).normalize();
-          this.tmpQuatLocal.copy(this.tmpQuatParent).invert().multiply(this.tmpQuatWorld).normalize();
-          calfBone.quaternion.slerp(this.tmpQuatLocal, ikWeight).normalize();
-          calfBone.updateMatrixWorld(true);
-        }
+        // 2. Exact single-axis Law-of-Cosines anatomical knee bend around pure local +X hinge!
+        //    Because Thigh's +X is strictly perpendicular to the (H, K, A) triangle, a pure +X knee rotation
+        //    lands the ankle on desiredAnkle with sub-mm precision and ZERO non-hinge twist or hyperextension!
+        const cosGamma = THREE.MathUtils.clamp((L1 * L1 + L2 * L2 - d * d) / (2 * L1 * L2), -1, 1);
+        const kneeBendRad = THREE.MathUtils.clamp(Math.PI - Math.acos(cosGamma), 0.05, 2.46);
+        this.tmpKneeQuat.setFromAxisAngle(this.axisX, kneeBendRad);
+        calfBone.quaternion.slerp(this.tmpKneeQuat, ikWeight).normalize();
       }
 
-      // 3. Level boot sole cleanly to BVH surface slope normal (stairs / ramps / dais rings!)
-      if (stance > 0.25) {
-        this.tmpInvRootQuat.copy(rig.rootGroup.quaternion).invert();
-        this.tmpLocalNormal.copy(surfNormal).applyQuaternion(this.tmpInvRootQuat).normalize();
-        const slopePitch = THREE.MathUtils.clamp(
-          Math.atan2(this.tmpLocalNormal.z, Math.max(0.25, this.tmpLocalNormal.y)),
-          -0.46,
-          0.46
-        );
-        const slopeRoll = THREE.MathUtils.clamp(
-          -Math.atan2(this.tmpLocalNormal.x, Math.max(0.25, this.tmpLocalNormal.y)),
-          -0.36,
-          0.36
-        );
-        // Counter-rotate calf world tilt so boot stays parallel to the flagstone tread!
+      // 2b. Final safety clamp guaranteeing strict anatomical knee flexion on every frame
+      this.tmpCalfEuler.setFromQuaternion(calfBone.quaternion, 'YXZ');
+      this.tmpCalfEuler.x = THREE.MathUtils.clamp(this.tmpCalfEuler.x, 0.05, 2.46);
+      this.tmpCalfEuler.y = THREE.MathUtils.clamp(this.tmpCalfEuler.y * 0.12, -0.05, 0.05);
+      this.tmpCalfEuler.z = THREE.MathUtils.clamp(this.tmpCalfEuler.z * 0.12, -0.04, 0.04);
+      calfBone.quaternion.setFromEuler(this.tmpCalfEuler).normalize();
+      calfBone.updateMatrixWorld(true);
+
+      // 3. Slope-Composed Boot Alignment (preserves heel-strike dorsiflexion & toe-off plantarflexion!)
+      if (stance > 0.18) {
+        this.tmpSlopeQuat.setFromUnitVectors(UP, surfNormal);
         calfBone.getWorldQuaternion(this.tmpQuatParent);
-        const targetFootWorld = rig.rootGroup.quaternion
-          .clone()
-          .multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(slopePitch, 0, slopeRoll, 'YXZ')));
-        this.tmpQuatLocal.copy(this.tmpQuatParent).invert().multiply(targetFootWorld).normalize();
-        footBone.quaternion.slerp(this.tmpQuatLocal, THREE.MathUtils.clamp(stance * 0.82, 0, 0.88)).normalize();
+
+        this.tmpFlatFootWorld.copy(this.tmpSlopeQuat).multiply(rig.rootGroup.quaternion).normalize();
+
+        footBone.getWorldQuaternion(this.tmpTargetFootWorld);
+        this.tmpTargetFootWorld.premultiply(this.tmpSlopeQuat).normalize();
+
+        const flatBlend = THREE.MathUtils.clamp(flatWeight * 0.78, 0, 0.82);
+        this.tmpTargetFootWorld.slerp(this.tmpFlatFootWorld, flatBlend).normalize();
+
+        this.tmpQuatLocal.copy(this.tmpQuatParent).invert().multiply(this.tmpTargetFootWorld).normalize();
+        footBone.quaternion.slerp(this.tmpQuatLocal, THREE.MathUtils.clamp(stance * 0.90, 0, 0.92)).normalize();
         footBone.updateMatrixWorld(true);
       }
     };
@@ -425,6 +474,7 @@ export class AnalyticalFootIK {
       hitL,
       this.lockL,
       stanceL,
+      flatL,
       this.smoothedNormalL,
       this.lastResult.leftTargetWorld
     );
@@ -436,9 +486,13 @@ export class AnalyticalFootIK {
       hitR,
       this.lockR,
       stanceR,
+      flatR,
       this.smoothedNormalR,
       this.lastResult.rightTargetWorld
     );
+
+    // Re-sync thigh_twist_l/r after IK adjusted thigh quaternions so steep stairs never pinch upper thighs!
+    updateAnatomicalTwistBones(rig);
 
     rig.rootGroup.updateMatrixWorld(true);
     bones[BONE.FOOT_L].getWorldPosition(this.lastResult.leftFootWorld);

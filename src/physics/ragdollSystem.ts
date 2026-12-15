@@ -2,6 +2,7 @@ import RAPIER from '@dimforge/rapier3d-compat';
 import * as THREE from 'three';
 import { SpatialSoundEngine } from '../audio/soundEngine';
 import { BONE, HeroVisualRig } from '../characters/heroRig';
+import { clampAnatomicalEuler, measureHingeFlexionX, updateAnatomicalTwistBones } from '../characters/jointConstraints';
 import { HeroId } from '../types/game';
 import { COLLISION_GROUP, makeCollisionGroups, PhysicsWorld } from './physicsWorld';
 
@@ -264,16 +265,25 @@ export class RagdollSystem {
         .applyQuaternion(qCInv);
 
       let jData: RAPIER.JointData;
+      let shiftedLimits: [number, number] | undefined = limits;
       if (kind === 'revolute') {
-        // Local +X axis is exact anatomical knee/elbow hinge axis across our 27-bone rig!
+        if (limits) {
+          // Rapier revolute limits are relative to initial spawn relative angle (0 = pose at death)!
+          // Offset physiological limits [minPhys, maxPhys] by current flexion angle theta0 so knees/elbows
+          // can NEVER hyperextend past 0 deg or fold 180 deg through the parent limb!
+          const rawTheta0 = measureHingeFlexionX(bones[jointBoneIdx].quaternion);
+          const theta0 = THREE.MathUtils.clamp(rawTheta0, limits[0] + 0.01, limits[1] - 0.01);
+          shiftedLimits = [limits[0] - theta0, limits[1] - theta0];
+        }
+        // Local +X axis is exact anatomical knee/elbow hinge axis across our 33-bone rig!
         jData = RAPIER.JointData.revolute(
           { x: anchor1.x, y: anchor1.y, z: anchor1.z },
           { x: anchor2.x, y: anchor2.y, z: anchor2.z },
           { x: 1, y: 0, z: 0 }
         );
-        if (limits) {
+        if (shiftedLimits) {
           jData.limitsEnabled = true;
-          jData.limits = [limits[0], limits[1]];
+          jData.limits = [shiftedLimits[0], shiftedLimits[1]];
         }
       } else {
         jData = RAPIER.JointData.spherical(
@@ -284,10 +294,10 @@ export class RagdollSystem {
 
       const j = this.physics.world.createImpulseJoint(jData, parentSeg.body, childSeg.body, true);
       j.setContactsEnabled(false);
-      if (kind === 'revolute' && limits) {
+      if (kind === 'revolute' && shiftedLimits) {
         const rev = j as RAPIER.RevoluteImpulseJoint;
-        rev.setLimits(limits[0], limits[1]);
-        rev.configureMotorVelocity(0, 0.45); // Gentle anatomical joint friction!
+        rev.setLimits(shiftedLimits[0], shiftedLimits[1]);
+        rev.configureMotorVelocity(0, 0.55); // Realistic anatomical joint resistance
       }
       joints.push(j);
     };
@@ -295,13 +305,13 @@ export class RagdollSystem {
     connectJoint(pelvis, chest, BONE.SPINE_1, 'spherical');
     connectJoint(chest, head, BONE.NECK, 'spherical');
     connectJoint(chest, upperArmL, BONE.UPPERARM_L, 'spherical');
-    connectJoint(upperArmL, lowerArmL, BONE.LOWERARM_L, 'revolute', [-2.2, -0.02]);
+    connectJoint(upperArmL, lowerArmL, BONE.LOWERARM_L, 'revolute', [-2.28, -0.04]);
     connectJoint(chest, upperArmR, BONE.UPPERARM_R, 'spherical');
-    connectJoint(upperArmR, lowerArmR, BONE.LOWERARM_R, 'revolute', [-2.2, -0.02]);
+    connectJoint(upperArmR, lowerArmR, BONE.LOWERARM_R, 'revolute', [-2.28, -0.04]);
     connectJoint(pelvis, thighL, BONE.THIGH_L, 'spherical');
-    connectJoint(thighL, calfL, BONE.CALF_L, 'revolute', [0.02, 2.25]);
+    connectJoint(thighL, calfL, BONE.CALF_L, 'revolute', [0.04, 2.28]);
     connectJoint(pelvis, thighR, BONE.THIGH_R, 'spherical');
-    connectJoint(thighR, calfR, BONE.CALF_R, 'revolute', [0.02, 2.25]);
+    connectJoint(thighR, calfR, BONE.CALF_R, 'revolute', [0.04, 2.28]);
 
     // 3. Apply lethal directional impulse & spin torque onto chest / head so eliminations fly dramatically!
     const impDir = lethalImpulseWorld.clone();
@@ -531,7 +541,13 @@ export class RagdollSystem {
     bones[BONE.PELVIS].position.copy(this.tmpLocalPelvis);
     bones[BONE.PELVIS].quaternion.copy(invRootQuat).multiply(pelvisWorldQuat).normalize();
 
-    // 3. Distribute Chest world rotation smoothly across SPINE_1 -> SPINE_2 -> SPINE_3!
+    const clampBoneQuat = (boneIdx: number, q: THREE.Quaternion, outQ: THREE.Quaternion) => {
+      const e = new THREE.Euler().setFromQuaternion(q, 'YXZ');
+      clampAnatomicalEuler(boneIdx, e);
+      outQ.setFromEuler(e).normalize();
+    };
+
+    // 3. Distribute Chest world rotation smoothly across SPINE_1 -> SPINE_2 -> SPINE_3 within human cone!
     const chestWorldPos = new THREE.Vector3();
     const chestWorldQuat = new THREE.Quaternion();
     readSegPose(chestSeg, chestWorldPos, chestWorldQuat);
@@ -540,23 +556,34 @@ export class RagdollSystem {
     if (this.tmpQuatChestRel.w < 0) {
       this.tmpQuatChestRel.set(-this.tmpQuatChestRel.x, -this.tmpQuatChestRel.y, -this.tmpQuatChestRel.z, -this.tmpQuatChestRel.w);
     }
+    // Enforce physiological total spine cone (<= ~46 deg bend, <= ~40 deg twist) so fallen bodies never fold in half!
+    const spineEuler = new THREE.Euler().setFromQuaternion(this.tmpQuatChestRel, 'YXZ');
+    spineEuler.x = THREE.MathUtils.clamp(spineEuler.x, -0.52, 0.78);
+    spineEuler.y = THREE.MathUtils.clamp(spineEuler.y, -0.68, 0.68);
+    spineEuler.z = THREE.MathUtils.clamp(spineEuler.z, -0.55, 0.55);
+    this.tmpQuatChestRel.setFromEuler(spineEuler).normalize();
+
     this.tmpQuatStep.copy(IDENTITY_QUAT).slerp(this.tmpQuatChestRel, 0.34);
     bones[BONE.SPINE_1].quaternion.copy(this.tmpQuatStep);
     bones[BONE.SPINE_2].quaternion.copy(this.tmpQuatStep);
-    // Exact remainder into SPINE_3 so qS1 * qS2 * qS3 === qChestRel!
     const qS12 = this.tmpQuatStep.clone().multiply(this.tmpQuatStep);
     bones[BONE.SPINE_3].quaternion.copy(qS12.invert()).multiply(this.tmpQuatChestRel).normalize();
 
-    // 4. Distribute Head world rotation cleanly across NECK (35%) and HEAD (65%)!
+    // 4. Distribute Head world rotation cleanly across NECK (35%) and HEAD (65%) within physiological neck cone!
     const headWorldPos = new THREE.Vector3();
     const headWorldQuat = new THREE.Quaternion();
     readSegPose(headSeg, headWorldPos, headWorldQuat);
     const headRel = chestWorldQuat.clone().invert().multiply(headWorldQuat).normalize();
     if (headRel.w < 0) headRel.set(-headRel.x, -headRel.y, -headRel.z, -headRel.w);
+    const neckEuler = new THREE.Euler().setFromQuaternion(headRel, 'YXZ');
+    neckEuler.x = THREE.MathUtils.clamp(neckEuler.x, -0.68, 0.72);
+    neckEuler.y = THREE.MathUtils.clamp(neckEuler.y, -0.95, 0.95);
+    neckEuler.z = THREE.MathUtils.clamp(neckEuler.z, -0.52, 0.52);
+    headRel.setFromEuler(neckEuler).normalize();
     bones[BONE.NECK].quaternion.copy(IDENTITY_QUAT).slerp(headRel, 0.35);
     bones[BONE.HEAD].quaternion.copy(bones[BONE.NECK].quaternion).invert().multiply(headRel).normalize();
 
-    // Neutralize clavicles softly so shoulder armor follows chest cleanly
+    // Neutralize clavicles & wrists softly so armor follows torso cleanly
     bones[BONE.CLAVICLE_L].quaternion.identity();
     bones[BONE.CLAVICLE_R].quaternion.identity();
     bones[BONE.HAND_L].quaternion.identity();
@@ -571,7 +598,7 @@ export class RagdollSystem {
       readSegPose(seg, this.tmpPosA, this.tmpQuatA);
       bones[parentBoneIdx].getWorldQuaternion(this.tmpQuatParent);
       this.tmpQuatLocal.copy(this.tmpQuatParent).invert().multiply(this.tmpQuatA).normalize();
-      bones[boneIdx].quaternion.copy(this.tmpQuatLocal);
+      clampBoneQuat(boneIdx, this.tmpQuatLocal, bones[boneIdx].quaternion);
       bones[boneIdx].updateMatrixWorld(true);
     };
 
@@ -584,11 +611,12 @@ export class RagdollSystem {
     syncLimbBone('thighR', BONE.THIGH_R, BONE.PELVIS);
     syncLimbBone('calfR', BONE.CALF_R, BONE.THIGH_R);
 
-    // Relax ankles gently on stone
+    // Relax ankles gently on stone & distribute smooth twist across all 6 anatomical twist bones!
     bones[BONE.FOOT_L].rotation.set(0.28, 0, 0);
     bones[BONE.FOOT_R].rotation.set(0.28, 0, 0);
     bones[BONE.TOE_L].rotation.set(0, 0, 0);
     bones[BONE.TOE_R].rotation.set(0, 0, 0);
+    updateAnatomicalTwistBones(rag.rig);
 
     // 5. Sync Dropped Physical Weapons (Dawnbreaker / Aegis Shield / Astral Staff!)
     for (const dw of rag.droppedWeapons) {
@@ -681,12 +709,14 @@ export class RagdollSystem {
     droppedWeaponCount: number;
     samplePelvisPos: [number, number, number] | null;
     sampleWeaponPos: [number, number, number] | null;
+    sampleJointAngles: { kneeL: number; kneeR: number; elbowL: number; elbowR: number } | null;
   } {
     let segmentBodyCount = 0;
     let jointCount = 0;
     let droppedWeaponCount = 0;
     let samplePelvisPos: [number, number, number] | null = null;
     let sampleWeaponPos: [number, number, number] | null = null;
+    let sampleJointAngles: { kneeL: number; kneeR: number; elbowL: number; elbowR: number } | null = null;
 
     for (const rag of this.activeRagdolls.values()) {
       segmentBodyCount += rag.segments.size;
@@ -706,6 +736,13 @@ export class RagdollSystem {
           const w = rag.droppedWeapons[0];
           sampleWeaponPos = [w.pos.x, w.pos.y, w.pos.z];
         }
+        const b = rag.rig.bones;
+        sampleJointAngles = {
+          kneeL: Number(measureHingeFlexionX(b[BONE.CALF_L].quaternion).toFixed(4)),
+          kneeR: Number(measureHingeFlexionX(b[BONE.CALF_R].quaternion).toFixed(4)),
+          elbowL: Number(measureHingeFlexionX(b[BONE.LOWERARM_L].quaternion).toFixed(4)),
+          elbowR: Number(measureHingeFlexionX(b[BONE.LOWERARM_R].quaternion).toFixed(4)),
+        };
       }
     }
 
@@ -716,6 +753,7 @@ export class RagdollSystem {
       droppedWeaponCount,
       samplePelvisPos,
       sampleWeaponPos,
+      sampleJointAngles,
     };
   }
 }

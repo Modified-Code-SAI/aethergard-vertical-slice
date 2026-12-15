@@ -1,8 +1,8 @@
 import * as THREE from 'three';
 import { SpatialSoundEngine } from '../audio/soundEngine';
-import { HeroAnimationEngine } from '../characters/animationEngine';
+import { HeroAnimationEngine, LocoStateName } from '../characters/animationEngine';
 import { AnalyticalFootIK } from '../characters/footIK';
-import { createHeroVisualRig, createTrainingDummyMesh, HeroVisualRig } from '../characters/heroRig';
+import { BONE_COUNT, createHeroVisualRig, createTrainingDummyMesh, HeroVisualRig } from '../characters/heroRig';
 import { SecondarySpringPhysics } from '../characters/springPhysics';
 import { PBRMaterialPack } from '../materials/pbrForge';
 import { DynamicPropsSystem } from '../physics/dynamicProps';
@@ -98,6 +98,13 @@ export interface ChampionEntity {
   resolvedRootYaw: number;
   aimYawDelta: number;
   isTurningInPlace: boolean;
+  wishDirX: number;
+  wishDirZ: number;
+  isWalking: boolean;
+  stridePhase: number;
+  locoState: LocoStateName;
+  leftFootStance: number;
+  rightFootStance: number;
   aimPitch: number;
   hp: number;
   maxHp: number;
@@ -267,7 +274,7 @@ export class CombatSystem {
       this.scene.add(barrierMesh);
     }
 
-    const anim = new HeroAnimationEngine(27);
+    const anim = new HeroAnimationEngine(BONE_COUNT);
     anim.syncYawImmediate(opts.yaw);
     const springs = new SecondarySpringPhysics();
     springs.resetClothToRig(rig);
@@ -293,6 +300,13 @@ export class CombatSystem {
       resolvedRootYaw: opts.yaw,
       aimYawDelta: 0,
       isTurningInPlace: false,
+      wishDirX: 0,
+      wishDirZ: 0,
+      isWalking: false,
+      stridePhase: 0,
+      locoState: 'idle',
+      leftFootStance: 1,
+      rightFootStance: 1,
       aimPitch: 0,
       hp: config.maxHp,
       maxHp: config.maxHp,

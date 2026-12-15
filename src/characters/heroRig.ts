@@ -7,8 +7,9 @@ import { HeroId, TeamId } from '../types/game';
 import { createLoftedMesh, createPauldronShell } from './sculptGeometry';
 
 /**
- * Shared 27-Bone Anatomical Humanoid + Cloth Skeleton Index Map
+ * Shared 33-Bone Anatomical Humanoid + Twist + Cloth Skeleton Index Map
  * Convention: Metres, +Y up, +Z forward, +X = Character Left, -X = Character Right.
+ * Indices 0..26 preserve canonical core/cloth joints; 27..32 add anatomical leaf twist bones.
  */
 export const BONE = {
   ROOT: 0,
@@ -38,7 +39,15 @@ export const BONE = {
   CALF_R: 24,
   FOOT_R: 25,
   TOE_R: 26,
+  UPPERARM_TWIST_L: 27,
+  LOWERARM_TWIST_L: 28,
+  UPPERARM_TWIST_R: 29,
+  LOWERARM_TWIST_R: 30,
+  THIGH_TWIST_L: 31,
+  THIGH_TWIST_R: 32,
 } as const;
+
+export const BONE_COUNT = 33;
 
 const BONE_NAMES: string[] = [
   'root',
@@ -68,7 +77,22 @@ const BONE_NAMES: string[] = [
   'calf_r',
   'foot_r',
   'toe_r',
+  'upperarm_twist_l',
+  'lowerarm_twist_l',
+  'upperarm_twist_r',
+  'lowerarm_twist_r',
+  'thigh_twist_l',
+  'thigh_twist_r',
 ];
+
+export interface HeroLimbAxes {
+  upperArmL: THREE.Vector3;
+  upperArmR: THREE.Vector3;
+  lowerArmL: THREE.Vector3;
+  lowerArmR: THREE.Vector3;
+  thighL: THREE.Vector3;
+  thighR: THREE.Vector3;
+}
 
 export interface HeroVisualRig {
   rootGroup: THREE.Group;
@@ -77,7 +101,17 @@ export interface HeroVisualRig {
   restPositions: THREE.Vector3[];
   /** Optional 4-bone articulated sculpted cape skeleton synced to BONE.CAPE_1..4 by springPhysics */
   capeMirrorBones?: THREE.Bone[];
+  /** True bind-pose segment directions of cape_01..04 in parent space (eliminates rest-pose kinks) */
+  capeRestDirs: THREE.Vector3[];
+  /** Measured bind-pose outward A-pose abduction angles (rad) from -Y for bind-aware neutral posing */
+  armBindTiltL: number;
+  armBindTiltR: number;
+  forearmBindTiltL: number;
+  forearmBindTiltR: number;
+  /** Exact bind-pose longitudinal unit vectors for Swing-Twist decomposition on all 6 twist bones */
+  limbAxes: HeroLimbAxes;
   hipHeight: number;
+  soleHeight: number;
   upperLegLen: number;
   lowerLegLen: number;
   handRAttach: THREE.Object3D;
@@ -263,6 +297,67 @@ function extractOrderedBones(clonedRoot: THREE.Object3D): {
   return { bones: ordered, skeleton: sm.skeleton };
 }
 
+function measureRigAnatomy(rootGroup: THREE.Group, bones: THREE.Bone[]): {
+  capeRestDirs: THREE.Vector3[];
+  armBindTiltL: number;
+  armBindTiltR: number;
+  forearmBindTiltL: number;
+  forearmBindTiltR: number;
+  limbAxes: HeroLimbAxes;
+  soleHeight: number;
+  upperLegLen: number;
+  lowerLegLen: number;
+} {
+  rootGroup.updateMatrixWorld(true);
+  const footWorld = new THREE.Vector3();
+  bones[BONE.FOOT_L].getWorldPosition(footWorld);
+  const soleHeight = THREE.MathUtils.clamp(footWorld.y, 0.06, 0.12);
+
+  const safeUnit = (v: THREE.Vector3, fallback: THREE.Vector3): THREE.Vector3 =>
+    v.lengthSq() > 1e-6 ? v.clone().normalize() : fallback.clone();
+
+  const downY = new THREE.Vector3(0, -1, 0);
+  const laL = bones[BONE.LOWERARM_L].position;
+  const laR = bones[BONE.LOWERARM_R].position;
+  const haL = bones[BONE.HAND_L].position;
+  const haR = bones[BONE.HAND_R].position;
+  const caL = bones[BONE.CALF_L].position;
+  const caR = bones[BONE.CALF_R].position;
+  const foL = bones[BONE.FOOT_L].position;
+
+  // Measure outward A-pose abduction tilt from -Y (always positive magnitude in radians)
+  const armBindTiltL = THREE.MathUtils.clamp(Math.atan2(Math.max(0, laL.x), Math.max(0.05, -laL.y)), 0, 0.65);
+  const armBindTiltR = THREE.MathUtils.clamp(Math.atan2(Math.max(0, -laR.x), Math.max(0.05, -laR.y)), 0, 0.65);
+  const forearmBindTiltL = THREE.MathUtils.clamp(Math.atan2(Math.max(0, haL.x), Math.max(0.05, -haL.y)), 0, 0.65);
+  const forearmBindTiltR = THREE.MathUtils.clamp(Math.atan2(Math.max(0, -haR.x), Math.max(0.05, -haR.y)), 0, 0.65);
+
+  const limbAxes: HeroLimbAxes = {
+    upperArmL: safeUnit(laL, downY),
+    upperArmR: safeUnit(laR, downY),
+    lowerArmL: safeUnit(haL, downY),
+    lowerArmR: safeUnit(haR, downY),
+    thighL: safeUnit(caL, downY),
+    thighR: safeUnit(caR, downY),
+  };
+
+  const c2 = safeUnit(bones[BONE.CAPE_2].position, downY);
+  const c3 = safeUnit(bones[BONE.CAPE_3].position, c2);
+  const c4 = safeUnit(bones[BONE.CAPE_4].position, c3);
+  const capeRestDirs = [c2, c3, c4, c4.clone()];
+
+  return {
+    capeRestDirs,
+    armBindTiltL,
+    armBindTiltR,
+    forearmBindTiltL,
+    forearmBindTiltR,
+    limbAxes,
+    soleHeight,
+    upperLegLen: Math.max(0.32, caL.length()),
+    lowerLegLen: Math.max(0.32, foL.length()),
+  };
+}
+
 function cloneStaticProp(template: THREE.Group, isEnemy: boolean): THREE.Group {
   const copy = template.clone(true);
   if (isEnemy) {
@@ -272,8 +367,8 @@ function cloneStaticProp(template: THREE.Group, isEnemy: boolean): THREE.Group {
 }
 
 /**
- * Builds Vaelor (Sunforged Templar) from our sculpted 27-bone rigged GLB +
- * Dawnbreaker Runeblade + Aegis Sun-Crest Shield + 4-Bone Articulated Tattered Crimson Cape + Feathered Pauldron Wings!
+ * Builds Vaelor (Sunforged Templar) from our 33-bone anatomically rigged GLB +
+ * Dawnbreaker Runeblade + Aegis Sun-Crest Shield + 4-Bone Articulated Crimson Cape + Clavicle-Mounted Pauldron Wings!
  */
 function buildSunforgedTemplar(team: TeamId): HeroVisualRig {
   if (!cachedModels) {
@@ -289,16 +384,17 @@ function buildSunforgedTemplar(team: TeamId): HeroVisualRig {
 
   const { bones, skeleton } = extractOrderedBones(heroClone);
   const restPositions = bones.map((b) => b.position.clone());
+  const anatomy = measureRigAnatomy(rootGroup, bones);
 
-  // Hand attachment sockets mounted directly inside the sculpted gauntlet palms
+  // Hand attachment sockets aligned directly inside the calibrated sculpted gauntlet palms
   const handRAttach = new THREE.Object3D();
   handRAttach.name = 'hand_r_attach';
-  handRAttach.position.set(0.01, -0.05, 0.04);
+  handRAttach.position.set(-0.008, -0.052, 0.022);
   bones[BONE.HAND_R].add(handRAttach);
 
   const handLAttach = new THREE.Object3D();
   handLAttach.name = 'hand_l_attach';
-  handLAttach.position.set(-0.01, -0.04, 0.04);
+  handLAttach.position.set(0.008, -0.048, 0.024);
   bones[BONE.HAND_L].add(handLAttach);
 
   // 1. Sculpted Dawnbreaker Runeblade (grip at (0,0,0), blazing runes extending +Y!)
@@ -306,8 +402,8 @@ function buildSunforgedTemplar(team: TeamId): HeroVisualRig {
   swordGroup.name = 'DawnbreakerRuneblade';
   const swordMesh = cloneStaticProp(cachedModels.weaponDawnbreaker, isEnemy);
   swordGroup.add(swordMesh);
-  // Natural heroic combat grip: blade angled forward & slightly outward to the right
-  swordGroup.rotation.set(Math.PI * 0.36, 0.14, 0.14);
+  // Natural heroic combat grip oriented cleanly in neutral anatomical palm frame
+  swordGroup.rotation.set(Math.PI * 0.42, 0.08, 0.06);
 
   const weaponGripPoint = new THREE.Object3D();
   weaponGripPoint.position.set(0, 0.08, 0);
@@ -318,18 +414,17 @@ function buildSunforgedTemplar(team: TeamId): HeroVisualRig {
   swordGroup.add(weaponTipPoint);
   handRAttach.add(swordGroup);
 
-  // 2. Sculpted Curved Aegis Sun-Crest Tower Shield on left forearm (radiant sunburst facing OUTWARD-FORWARD!)
+  // 2. Sculpted Curved Aegis Sun-Crest Tower Shield on left bracer/palm (radiant sunburst facing OUTWARD-FORWARD!)
   const shieldGroup = new THREE.Group();
   shieldGroup.name = 'AegisSunShield';
   const shieldMesh = cloneStaticProp(cachedModels.weaponAegisShield, isEnemy);
   shieldMesh.scale.setScalar(0.94);
   shieldGroup.add(shieldMesh);
-  // +Z on shieldMesh is the sculpted golden sunburst front; orient it facing +X/+Z outward from left forearm!
-  shieldGroup.position.set(0.09, 0.06, 0.07);
-  shieldGroup.rotation.set(-0.06, 0.42, 0.12);
+  shieldGroup.position.set(0.075, 0.065, 0.068);
+  shieldGroup.rotation.set(-0.04, 0.48, 0.08);
   handLAttach.add(shieldGroup);
 
-  // 3. Sculpted 4-Bone Articulated Tattered Crimson Damask Cape!
+  // 3. Sculpted 4-Bone Articulated Tattered Crimson Damask Cape aligned 1:1 with BONE.CAPE_1 clasp!
   const capeClone = SkeletonUtils.clone(cachedModels.gearTemplarCape) as THREE.Group;
   if (isEnemy) {
     capeClone.traverse((o) => {
@@ -343,7 +438,8 @@ function buildSunforgedTemplar(team: TeamId): HeroVisualRig {
       }
     });
   }
-  capeClone.position.set(0, 0.12, -0.175);
+  capeClone.position.copy(bones[BONE.CAPE_1].position);
+  capeClone.position.y += 0.025;
   bones[BONE.SPINE_3].add(capeClone);
 
   const capeMirrorBones: THREE.Bone[] = [];
@@ -360,16 +456,17 @@ function buildSunforgedTemplar(team: TeamId): HeroVisualRig {
     }
   });
 
-  // 4. Sculpted Feathered Golden Angel-Wing Pauldron Crests (sweeping majestically upward & back!)
+  // 4. Sculpted Feathered Golden Angel-Wing Pauldron Crests mounted on CLAVICLE_L/R (scapula)
+  //    so overhead greatsword cleaves & Solar Judgment NEVER drive the wings through Vaelor's greathelm!
   const wingL = cloneStaticProp(cachedModels.gearTemplarWingR, isEnemy);
-  wingL.position.set(0.08, 0.08, -0.04);
-  wingL.rotation.set(0.08, -0.28, -0.06);
-  bones[BONE.UPPERARM_L].add(wingL);
+  wingL.position.set(0.215, 0.062, -0.058);
+  wingL.rotation.set(0.08, -0.32, -0.08);
+  bones[BONE.CLAVICLE_L].add(wingL);
 
   const wingR = cloneStaticProp(cachedModels.gearTemplarWingL, isEnemy);
-  wingR.position.set(-0.08, 0.08, -0.04);
-  wingR.rotation.set(0.08, 0.28, 0.06);
-  bones[BONE.UPPERARM_R].add(wingR);
+  wingR.position.set(-0.215, 0.062, -0.058);
+  wingR.rotation.set(0.08, 0.32, 0.08);
+  bones[BONE.CLAVICLE_R].add(wingR);
 
   const castOriginPoint = new THREE.Object3D();
   castOriginPoint.position.set(0, 0.05, 0.56);
@@ -381,9 +478,8 @@ function buildSunforgedTemplar(team: TeamId): HeroVisualRig {
     bones,
     restPositions,
     capeMirrorBones,
+    ...anatomy,
     hipHeight: bones[BONE.PELVIS].position.y,
-    upperLegLen: Math.abs(bones[BONE.CALF_L].position.y),
-    lowerLegLen: Math.abs(bones[BONE.FOOT_L].position.y),
     handRAttach,
     handLAttach,
     weaponMeshGroup: swordGroup,
@@ -399,18 +495,19 @@ function buildSunforgedTemplar(team: TeamId): HeroVisualRig {
       const swayP = physicsSway?.pitch ?? 0;
       const swayR = physicsSway?.roll ?? 0;
       const swayB = physicsSway?.bounce ?? 0;
-      const breathe = Math.sin(timeSec * 2.2) * 0.025;
-      wingL.rotation.x = 0.08 + swayP * 0.32;
-      wingL.rotation.z = -0.06 + breathe - swayB * 0.45 + swayR * 0.25;
-      wingR.rotation.x = 0.08 + swayP * 0.32;
-      wingR.rotation.z = 0.06 - breathe + swayB * 0.45 + swayR * 0.25;
+      const breathe = Math.sin(timeSec * 2.2) * 0.022;
+      // Subtle damped wing flare clamped clear of helmet
+      wingL.rotation.x = THREE.MathUtils.clamp(0.08 + swayP * 0.24, -0.18, 0.34);
+      wingL.rotation.z = THREE.MathUtils.clamp(-0.08 + breathe - swayB * 0.28 + swayR * 0.18, -0.36, 0.14);
+      wingR.rotation.x = THREE.MathUtils.clamp(0.08 + swayP * 0.24, -0.18, 0.34);
+      wingR.rotation.z = THREE.MathUtils.clamp(0.08 - breathe + swayB * 0.28 + swayR * 0.18, -0.14, 0.36);
       shieldGroup.scale.setScalar(shieldActive ? 1.05 : 0.96);
     },
   };
 }
 
 /**
- * Builds Lyra (Sovereign Aetherweaver) from our sculpted 27-bone rigged GLB +
+ * Builds Lyra (Sovereign Aetherweaver) from our 33-bone anatomically rigged GLB +
  * Open-Cradle Astral Spire Staff + Wrought-Gold Astrolabe Back-Halo + Twin Hovering Shoulder Crystals!
  */
 function buildAetherweaver(team: TeamId): HeroVisualRig {
@@ -427,15 +524,17 @@ function buildAetherweaver(team: TeamId): HeroVisualRig {
 
   const { bones, skeleton } = extractOrderedBones(heroClone);
   const restPositions = bones.map((b) => b.position.clone());
+  const anatomy = measureRigAnatomy(rootGroup, bones);
 
+  // Calibrated palm sockets matched to Lyra's isolated hand_r / hand_l wrist centers
   const handRAttach = new THREE.Object3D();
   handRAttach.name = 'hand_r_attach';
-  handRAttach.position.set(0.0, -0.04, 0.03);
+  handRAttach.position.set(-0.005, -0.052, 0.018);
   bones[BONE.HAND_R].add(handRAttach);
 
   const handLAttach = new THREE.Object3D();
   handLAttach.name = 'hand_l_attach';
-  handLAttach.position.set(0.0, -0.04, 0.04);
+  handLAttach.position.set(0.005, -0.050, 0.022);
   bones[BONE.HAND_L].add(handLAttach);
 
   // 1. Sculpted Astral Spire Staff with Open Wrought-Gold Cradle & Radiant Crystal Core!
@@ -443,7 +542,7 @@ function buildAetherweaver(team: TeamId): HeroVisualRig {
   staffGroup.name = 'AstralSpireStaff';
   const staffMesh = cloneStaticProp(cachedModels.weaponAstralStaff, isEnemy);
   staffGroup.add(staffMesh);
-  staffGroup.rotation.set(0.24, 0.10, 0.16);
+  staffGroup.rotation.set(0.28, 0.08, 0.06);
 
   const weaponGripPoint = new THREE.Object3D();
   weaponGripPoint.position.set(0, 0.12, 0);
@@ -492,9 +591,8 @@ function buildAetherweaver(team: TeamId): HeroVisualRig {
     skeleton,
     bones,
     restPositions,
+    ...anatomy,
     hipHeight: bones[BONE.PELVIS].position.y,
-    upperLegLen: Math.abs(bones[BONE.CALF_L].position.y),
-    lowerLegLen: Math.abs(bones[BONE.FOOT_L].position.y),
     handRAttach,
     handLAttach,
     weaponMeshGroup: staffGroup,

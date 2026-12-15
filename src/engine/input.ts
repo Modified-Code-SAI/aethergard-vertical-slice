@@ -17,6 +17,7 @@ export class InputManager {
     right: 0,
     jumpQueued: false,
     sprint: false,
+    walk: false,
     lmb: false,
     rmb: false,
     q: false,
@@ -107,7 +108,8 @@ export class InputManager {
 
     this.state.forward = f;
     this.state.right = r;
-    this.state.sprint = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+    this.state.walk = this.keys.has('AltLeft') || this.keys.has('AltRight');
+    this.state.sprint = !this.state.walk && (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'));
 
     if (this.jumpBufferTimer > 0) {
       this.jumpBufferTimer = Math.max(0, this.jumpBufferTimer - dt);
@@ -136,6 +138,9 @@ export class InputManager {
   private bindEvents(): void {
     window.addEventListener('keydown', (ev) => {
       this.callbacks.onAudioUnlock?.();
+      if (ev.code === 'AltLeft' || ev.code === 'AltRight') {
+        ev.preventDefault();
+      }
       if (ev.code === 'Escape') {
         this.softAimActive = false;
         this.hasLastCursor = false;

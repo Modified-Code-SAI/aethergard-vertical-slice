@@ -19,7 +19,7 @@ function loadBrowserDriver() {
   throw new Error('No headless browser driver found.');
 }
 
-async function captureSuite({ url, outDir }) {
+async function captureSuite({ url, outDir, onlyPrefixes }) {
   const resolvedOut = path.resolve(outDir);
   fs.mkdirSync(resolvedOut, { recursive: true });
 
@@ -60,18 +60,21 @@ async function captureSuite({ url, outDir }) {
       while (window.__AAA_READY__ !== true && performance.now() < deadline) {
         await new Promise((r) => setTimeout(r, 100));
       }
-      for (let i = 0; i < 4; i++) {
+      for (let i = 0; i < 3; i++) {
         await new Promise((r) => requestAnimationFrame(r));
       }
     });
 
     const captures = [];
+    const shouldCapture = (shotName) =>
+      !onlyPrefixes || onlyPrefixes.length === 0 || onlyPrefixes.some((p) => shotName.startsWith(p));
 
     async function grabShot(shotName, setupFn) {
+      if (!shouldCapture(shotName)) return;
       const stats = await page.evaluate(async (fnSrc) => {
         const fn = eval(`(${fnSrc})`);
         await fn();
-        for (let i = 0; i < 3; i++) {
+        for (let i = 0; i < 2; i++) {
           await new Promise((r) => requestAnimationFrame(r));
         }
         const srcCanvas = document.querySelector('canvas');
@@ -200,21 +203,83 @@ async function captureSuite({ url, outDir }) {
       window.__AAA_DEBUG_CAMERA__.stepSimulationTicks(28);
       window.__AAA_DEBUG_CAMERA__.setPose([15.0, 2.45, 11.6], [17.85, 2.25, 10.6], 'debug_ik');
     });
-    await page.evaluate(() => window.__AAA_DEBUG_CAMERA__.setPhysicsDebug(false));
+    if (shouldCapture('v4_physics_debug_ik')) {
+      await page.evaluate(() => window.__AAA_DEBUG_CAMERA__.setPhysicsDebug(false));
+    }
 
-    const allSanityPassed = captures.every((c) => c.sanityPass) && consoleErrors.length === 0;
+    // 13. v5.0 Templar Mid-Sprint Athletic Stride (3/4 profile, bent knee drive, 6-capsule billowing cape)
+    await grabShot('v5_templar_sprint_stride', () => {
+      window.__AAA_DEBUG_CAMERA__.setMode('sandbox');
+      window.__AAA_DEBUG_CAMERA__.swapHero('templar');
+      window.__AAA_DEBUG_CAMERA__.teleportPlayer(0, NaN, 13.5, Math.PI);
+      window.__AAA_DEBUG_CAMERA__.setSyntheticKey('ShiftLeft', true);
+      window.__AAA_DEBUG_CAMERA__.setSyntheticKey('KeyW', true);
+      window.__AAA_DEBUG_CAMERA__.stepSimulationTicks(24);
+      window.__AAA_DEBUG_CAMERA__.setSyntheticKey('ShiftLeft', false);
+      window.__AAA_DEBUG_CAMERA__.setSyntheticKey('KeyW', false);
+      const p = window.__AAA_DEBUG_CAMERA__.getPhysicsTelemetry().playerPos;
+      // Offset target slightly ahead (-Z) to account for 2-rAF deceleration coast, keeping Vaelor centered!
+      window.__AAA_DEBUG_CAMERA__.setPose([p[0] + 2.65, p[1] + 1.25, p[2] - 2.15], [p[0], p[1] + 0.92, p[2] - 0.55], 'v5_sprint');
+    });
+
+    // 14. v5.0 Templar Overhead Cleave Apex (Solar Judgment / Consecrated lift: 0 shoulder tears, wings clear of helmet!)
+    await grabShot('v5_templar_overhead_cleave', () => {
+      window.__AAA_DEBUG_CAMERA__.setMode('sandbox');
+      window.__AAA_DEBUG_CAMERA__.swapHero('templar');
+      window.__AAA_DEBUG_CAMERA__.teleportPlayer(0, NaN, 10.5, Math.PI);
+      window.__AAA_DEBUG_CAMERA__.stepSimulationTicks(10);
+      window.__AAA_DEBUG_CAMERA__.triggerShowcaseCast('q');
+      window.__AAA_DEBUG_CAMERA__.stepSimulationTicks(3); // + 2 rAFs (~0.10s) -> lands right at peak overhead lift (t ~ 0.24)!
+      const p = window.__AAA_DEBUG_CAMERA__.getPhysicsTelemetry().playerPos;
+      window.__AAA_DEBUG_CAMERA__.setPose([p[0] + 1.65, p[1] + 1.50, p[2] - 2.45], [p[0], p[1] + 1.18, p[2]], 'v5_overhead');
+    });
+
+    // 15. v5.0 Aetherweaver Mid-Pyroclasm Cast Apex (0 hip-to-hand bleed, clean neutral arm/elbow bend, staff grip!)
+    await grabShot('v5_aetherweaver_cast_pose', () => {
+      window.__AAA_DEBUG_CAMERA__.setMode('sandbox');
+      window.__AAA_DEBUG_CAMERA__.swapHero('aetherweaver');
+      window.__AAA_DEBUG_CAMERA__.teleportPlayer(0, NaN, 10.5, Math.PI);
+      window.__AAA_DEBUG_CAMERA__.stepSimulationTicks(10);
+      window.__AAA_DEBUG_CAMERA__.triggerShowcaseCast('q'); // Aether Singularity overhead staff + left-hand gravity weave!
+      window.__AAA_DEBUG_CAMERA__.stepSimulationTicks(8); // + 2 rAFs (~0.10s) -> lands right at peak weave apex (t ~ 0.40)!
+      const p = window.__AAA_DEBUG_CAMERA__.getPhysicsTelemetry().playerPos;
+      window.__AAA_DEBUG_CAMERA__.setPose([p[0] - 1.45, p[1] + 1.38, p[2] - 2.45], [p[0], p[1] + 1.05, p[2]], 'v5_mage_cast');
+    });
+
+    // 16. v5.0 Aetherweaver Grounded Walk Stride (Alt+W walk gait, natural heel/toe rocker, flowing rear battle-coat!)
+    await grabShot('v5_aetherweaver_walk_stride', () => {
+      window.__AAA_DEBUG_CAMERA__.setMode('sandbox');
+      window.__AAA_DEBUG_CAMERA__.swapHero('aetherweaver');
+      window.__AAA_DEBUG_CAMERA__.teleportPlayer(0, NaN, 12.0, Math.PI);
+      window.__AAA_DEBUG_CAMERA__.setSyntheticKey('AltLeft', true);
+      window.__AAA_DEBUG_CAMERA__.setSyntheticKey('KeyW', true);
+      window.__AAA_DEBUG_CAMERA__.stepSimulationTicks(30);
+      window.__AAA_DEBUG_CAMERA__.setSyntheticKey('AltLeft', false);
+      window.__AAA_DEBUG_CAMERA__.setSyntheticKey('KeyW', false);
+      const p = window.__AAA_DEBUG_CAMERA__.getPhysicsTelemetry().playerPos;
+      window.__AAA_DEBUG_CAMERA__.setPose([p[0] + 2.35, p[1] + 1.12, p[2] - 1.85], [p[0], p[1] + 0.90, p[2] - 0.15], 'v5_mage_walk');
+    });
+
+    const manifestPath = path.join(resolvedOut, 'visual_critic_manifest.json');
+    let mergedCaptures = captures;
+    if (onlyPrefixes && onlyPrefixes.length > 0 && fs.existsSync(manifestPath)) {
+      try {
+        const prev = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+        const byAngle = new Map((prev.captures || []).map((c) => [c.angle, c]));
+        for (const c of captures) byAngle.set(c.angle, c);
+        mergedCaptures = Array.from(byAngle.values());
+      } catch (_) {}
+    }
+
+    const allSanityPassed = mergedCaptures.every((c) => c.sanityPass) && consoleErrors.length === 0;
     const manifest = {
       timestamp: new Date().toISOString(),
       url,
       sanityPassed: allSanityPassed,
       consoleErrors,
-      captures,
+      captures: mergedCaptures,
     };
-    fs.writeFileSync(
-      path.join(resolvedOut, 'visual_critic_manifest.json'),
-      JSON.stringify(manifest, null, 2),
-      'utf-8'
-    );
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf-8');
     return manifest;
   } finally {
     await browser.close();
@@ -227,9 +292,13 @@ const getArg = (flag, fallback) => {
   return idx !== -1 && args[idx + 1] ? args[idx + 1] : fallback;
 };
 
+const onlyArg = getArg('--only', '');
+const onlyPrefixes = onlyArg ? onlyArg.split(',').map((s) => s.trim()).filter(Boolean) : [];
+
 captureSuite({
   url: getArg('--url', 'http://127.0.0.1:5173'),
   outDir: getArg('--out', './audit_artifacts'),
+  onlyPrefixes,
 })
   .then((m) => process.exit(m.sanityPassed ? 0 : 1))
   .catch((err) => {

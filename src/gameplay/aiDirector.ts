@@ -253,10 +253,14 @@ export class AIDirector {
           ? 23.5
           : bot.config.moveSpeed * dirScale * (bot.shieldActive ? 0.62 : 0.94);
 
+      bot.wishDirX = bot.dashTimer > 0 ? bot.dashDir.x : moveX;
+      bot.wishDirZ = bot.dashTimer > 0 ? bot.dashDir.z : moveZ;
+      bot.isWalking = false;
+
       physics.stepAgent(
         bot.body,
-        bot.dashTimer > 0 ? bot.dashDir.x : moveX,
-        bot.dashTimer > 0 ? bot.dashDir.z : moveZ,
+        bot.wishDirX,
+        bot.wishDirZ,
         speedCap,
         wantJump,
         bot.config.jumpSpeed,

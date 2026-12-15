@@ -65,10 +65,38 @@ async function runPhysicsAnimVerification({ url, outDir }) {
       const t0 = api.getPhysicsTelemetry();
       report.rapierWasmActive = t0.rapierWasmActive;
 
-      // 2. Staircase 3D Pole-Vector Foot IK Check (East South staircase: x=17.85, steps run z=7.5..13.66!)
-      // Stand facing +X (yaw = PI/2) across two steps so left and right boots rest on DIFFERENT stone treads!
+      // 2. 33-Bone Anatomical Rig & Active Twist-Bone Articulation Check (Both Heroes!)
+      const templarBones = t0.boneCount;
+      api.triggerShowcaseCast('lmb');
+      let templarPeakTwist = 0;
+      for (let f = 0; f < 24; f++) {
+        api.stepSimulationTicks(1);
+        templarPeakTwist = Math.max(templarPeakTwist, api.getPhysicsTelemetry().twistMagSum);
+      }
+      api.swapHero('aetherweaver');
+      api.stepSimulationTicks(12);
+      const mageBones = api.getPhysicsTelemetry().boneCount;
+      api.triggerShowcaseCast('rmb');
+      let magePeakTwist = 0;
+      for (let f = 0; f < 24; f++) {
+        api.stepSimulationTicks(1);
+        magePeakTwist = Math.max(magePeakTwist, api.getPhysicsTelemetry().twistMagSum);
+      }
+      report.rig33AndTwist = {
+        templarBones,
+        mageBones,
+        templarPeakTwist: Number(templarPeakTwist.toFixed(4)),
+        magePeakTwist: Number(magePeakTwist.toFixed(4)),
+        passed: templarBones === 33 && mageBones === 33 && templarPeakTwist > 0.2 && magePeakTwist > 0.2,
+      };
+
+      // Switch back to Templar for Staircase & Turn-in-Place checks
+      api.swapHero('templar');
+      api.stepSimulationTicks(12);
+
+      // 3. Staircase 3D Pole-Vector Foot IK Check (East South staircase: x=17.85, steps run z=7.5..13.66!)
       api.teleportPlayer(17.85, NaN, 10.6, Math.PI * 0.5);
-      api.stepSimulationTicks(30);
+      api.stepSimulationTicks(32);
       const tStair = api.getPhysicsTelemetry();
       const footDiffY = Math.abs(tStair.leftFootY - tStair.rightFootY);
       report.stairFootIK = {
@@ -81,9 +109,7 @@ async function runPhysicsAnimVerification({ url, outDir }) {
         passed: footDiffY >= 0.12 && tStair.pelvisDrop < -0.01 && (tStair.leftFootLocked || tStair.rightFootLocked),
       };
 
-      // 3. Turn-in-Place Decoupling Check:
-      // Place hero on flat central courtyard facing PI; turn aim +35 deg (0.61 rad) -> lower body stays planted;
-      // then turn aim +75 deg (1.32 rad) -> triggers Turn-in-Place pivot step aligning root yaw cleanly!
+      // 4. Turn-in-Place Decoupling & 2-Step Completion Check
       const wrap = (a) => {
         let r = a;
         while (r > Math.PI) r -= Math.PI * 2;
@@ -91,7 +117,7 @@ async function runPhysicsAnimVerification({ url, outDir }) {
         return r;
       };
       api.teleportPlayer(0, NaN, 12.2, Math.PI);
-      api.stepSimulationTicks(12);
+      api.stepSimulationTicks(14);
       const tBeforeTurn = api.getPhysicsTelemetry();
       api.setPlayerYaw(Math.PI + 0.61); // +35 deg (< 52 deg threshold)
       api.stepSimulationTicks(18);
@@ -99,18 +125,12 @@ async function runPhysicsAnimVerification({ url, outDir }) {
       const smallRootDrift = Math.abs(wrap(tSmallTurn.playerRootYaw - tBeforeTurn.playerRootYaw));
 
       api.setPlayerYaw(Math.PI + 1.32); // +75.6 deg (> 52 deg threshold)
-      api.stepSimulationTicks(5);
+      api.stepSimulationTicks(6);
       const tMidPivot = api.getPhysicsTelemetry();
-      api.stepSimulationTicks(30);
+      api.stepSimulationTicks(34);
       const tAfterPivot = api.getPhysicsTelemetry();
       const postPivotErr = Math.abs(wrap(tAfterPivot.playerAimYaw - tAfterPivot.playerRootYaw));
       report.turnInPlace = {
-        beforeRoot: Number(tBeforeTurn.playerRootYaw.toFixed(4)),
-        beforeAim: Number(tBeforeTurn.playerAimYaw.toFixed(4)),
-        smallRoot: Number(tSmallTurn.playerRootYaw.toFixed(4)),
-        smallAim: Number(tSmallTurn.playerAimYaw.toFixed(4)),
-        afterRoot: Number(tAfterPivot.playerRootYaw.toFixed(4)),
-        afterAim: Number(tAfterPivot.playerAimYaw.toFixed(4)),
         smallRootDrift: Number(smallRootDrift.toFixed(4)),
         smallAimYawDelta: Number(tSmallTurn.playerAimYawDelta.toFixed(4)),
         midPivotActive: tMidPivot.playerTurningInPlace,
@@ -122,11 +142,119 @@ async function runPhysicsAnimVerification({ url, outDir }) {
           postPivotErr < 0.08,
       };
 
-      // 4. Verlet Cloth Backpedal Anti-Clipping + Exact Heel-Strike Event Check
+      // 5. Multi-Mode Locomotion Foot-Skating & Stride-Lock Check (Walk / Run / Sprint / Strafe / Backpedal)
+      const measureModeSlip = (keys, ticks) => {
+        api.teleportPlayer(0, NaN, 11.5, Math.PI);
+        api.stepSimulationTicks(10);
+        for (const k of keys) api.setSyntheticKey(k, true);
+        let slipSum = 0;
+        let slipSamples = 0;
+        let prevL = null;
+        let prevR = null;
+        let prevLockedL = false;
+        let prevLockedR = false;
+        let seenStates = new Set();
+
+        for (let f = 0; f < ticks; f++) {
+          api.stepSimulationTicks(1);
+          const tc = api.getPhysicsTelemetry();
+          seenStates.add(tc.locoState);
+          if (f >= 12) {
+            if (tc.leftFootLocked && prevLockedL && tc.leftFootStance > 0.85 && prevL) {
+              slipSum += Math.hypot(tc.leftFootWorld[0] - prevL[0], tc.leftFootWorld[2] - prevL[2]);
+              slipSamples++;
+            }
+            if (tc.rightFootLocked && prevLockedR && tc.rightFootStance > 0.85 && prevR) {
+              slipSum += Math.hypot(tc.rightFootWorld[0] - prevR[0], tc.rightFootWorld[2] - prevR[2]);
+              slipSamples++;
+            }
+          }
+          prevL = tc.leftFootWorld;
+          prevR = tc.rightFootWorld;
+          prevLockedL = tc.leftFootLocked;
+          prevLockedR = tc.rightFootLocked;
+        }
+        for (const k of keys) api.setSyntheticKey(k, false);
+        api.stepSimulationTicks(12);
+        return {
+          avgPerTickSlipM: Number((slipSamples > 0 ? slipSum / slipSamples : 0).toFixed(4)),
+          samples: slipSamples,
+          states: Array.from(seenStates),
+        };
+      };
+
+      const walkSlip = measureModeSlip(['AltLeft', 'KeyW'], 58);
+      const runSlip = measureModeSlip(['KeyW'], 58);
+      const sprintSlip = measureModeSlip(['ShiftLeft', 'KeyW'], 58);
+      const strafeSlip = measureModeSlip(['KeyD'], 52);
+      const backSlip = measureModeSlip(['KeyS'], 52);
+
+      report.footSkatingAndModes = {
+        walk: walkSlip,
+        run: runSlip,
+        sprint: sprintSlip,
+        strafe: strafeSlip,
+        backpedal: backSlip,
+        passed:
+          walkSlip.samples >= 10 &&
+          walkSlip.avgPerTickSlipM < 0.015 &&
+          runSlip.samples >= 6 &&
+          runSlip.avgPerTickSlipM < 0.032 &&
+          sprintSlip.avgPerTickSlipM < 0.042 &&
+          strafeSlip.avgPerTickSlipM < 0.032 &&
+          backSlip.avgPerTickSlipM < 0.030,
+      };
+
+      // 6. Anatomical Joint ROM & Anti-A-Pose-Snap Audit across BOTH Heroes & ALL Abilities!
+      let minKnee = 99;
+      let maxKnee = -99;
+      let maxSpineYaw = 0;
+      let maxArmJumpPerTick = 0;
+
+      const auditAbilities = (heroId, slots) => {
+        api.swapHero(heroId);
+        api.teleportPlayer(0, NaN, 10.0, Math.PI);
+        api.stepSimulationTicks(12);
+        for (const slot of slots) {
+          api.triggerShowcaseCast(slot);
+          let prevArm = api.getPhysicsTelemetry().upperArmAngleR;
+          for (let f = 0; f < 40; f++) {
+            api.stepSimulationTicks(1);
+            const tc = api.getPhysicsTelemetry();
+            minKnee = Math.min(minKnee, tc.kneeAngleL, tc.kneeAngleR);
+            maxKnee = Math.max(maxKnee, tc.kneeAngleL, tc.kneeAngleR);
+            maxSpineYaw = Math.max(maxSpineYaw, Math.abs(tc.cumulativeSpineYaw));
+            const jump = Math.abs(tc.upperArmAngleR - prevArm);
+            if (jump > maxArmJumpPerTick) maxArmJumpPerTick = jump;
+            prevArm = tc.upperArmAngleR;
+          }
+          api.stepSimulationTicks(10);
+        }
+      };
+
+      auditAbilities('templar', ['lmb', 'lmb', 'lmb', 'q', 'f', 'e']);
+      auditAbilities('aetherweaver', ['lmb', 'lmb', 'rmb', 'q', 'f', 'e']);
+
+      report.anatomicalROMAndSmoothness = {
+        minKneeRad: Number(minKnee.toFixed(4)),
+        maxKneeRad: Number(maxKnee.toFixed(4)),
+        maxCumulativeSpineYawRad: Number(maxSpineYaw.toFixed(4)),
+        maxArmJumpPerTickRad: Number(maxArmJumpPerTick.toFixed(4)),
+        passed:
+          minKnee >= -0.02 &&
+          maxKnee <= 2.58 &&
+          maxSpineYaw <= 1.08 &&
+          maxArmJumpPerTick <= 0.55,
+      };
+
+      // 7. 6-Capsule Verlet Cloth Backpedal Anti-Clipping + Exact Heel-Strike Event Check
+      api.swapHero('templar');
+      api.teleportPlayer(0, NaN, 11.0, Math.PI);
+      api.stepSimulationTicks(10);
       const strikesBefore = api.getPhysicsTelemetry().heelStrikesCount;
       api.setSyntheticKey('KeyS', true);
       let minClearanceSeen = 1.0;
-      for (let f = 0; f < 60; f++) {
+      for (let f = 0; f < 64; f++) {
         api.stepSimulationTicks(1);
         const tc = api.getPhysicsTelemetry();
         if (tc.minClothClearance < minClearanceSeen) minClearanceSeen = tc.minClothClearance;
@@ -140,13 +268,23 @@ async function runPhysicsAnimVerification({ url, outDir }) {
         passed: minClearanceSeen >= -0.008 && strikesAfter - strikesBefore >= 2,
       };
 
-      // 5. True 11-Body Rapier3D Articulated Ragdoll + Physical Dropped Weapons + Zero-Leak Respawn!
+      // 8. True 11-Body Rapier3D Articulated Ragdoll + Anatomical Limit Check + Zero-Leak Respawn!
       api.teleportPlayer(0, NaN, 8.0, Math.PI);
       const bodiesBeforeRagdoll = api.getPhysicsTelemetry().dynamicBodyCount;
       api.triggerTestElimination('enemy_templar', [-17.5, NaN, 8.2]);
       api.stepSimulationTicks(2);
       const tRagStart = api.getPhysicsTelemetry();
-      api.stepSimulationTicks(75);
+
+      let ragMinKnee = 99;
+      let ragMaxElbow = -99;
+      for (let f = 0; f < 75; f++) {
+        api.stepSimulationTicks(1);
+        const ja = api.getPhysicsTelemetry().ragdoll.sampleJointAngles;
+        if (ja) {
+          ragMinKnee = Math.min(ragMinKnee, ja.kneeL, ja.kneeR);
+          ragMaxElbow = Math.max(ragMaxElbow, ja.elbowL, ja.elbowR);
+        }
+      }
       const tRagSettled = api.getPhysicsTelemetry();
 
       let pelvisDisp = 0;
@@ -165,6 +303,8 @@ async function runPhysicsAnimVerification({ url, outDir }) {
         jointCount: tRagStart.ragdoll.jointCount,
         droppedWeaponCount: tRagStart.ragdoll.droppedWeaponCount,
         pelvisDisplacementM: Number(pelvisDisp.toFixed(3)),
+        ragMinKneeRad: Number(ragMinKnee.toFixed(4)),
+        ragMaxElbowRad: Number(ragMaxElbow.toFixed(4)),
         bodiesBefore: bodiesBeforeRagdoll,
         bodiesAfterRespawn: tAfterRespawn.dynamicBodyCount,
         ragdollActiveAfterRespawn: tAfterRespawn.ragdoll.activeCount,
@@ -173,11 +313,13 @@ async function runPhysicsAnimVerification({ url, outDir }) {
           tRagStart.ragdoll.jointCount === 10 &&
           tRagStart.ragdoll.droppedWeaponCount === 2 &&
           pelvisDisp > 0.45 &&
+          ragMinKnee >= 0.0 &&
+          ragMaxElbow <= 0.02 &&
           tAfterRespawn.ragdoll.activeCount === 0 &&
           tAfterRespawn.dynamicBodyCount === 0,
       };
 
-      // 6. Shatterable Relic Amphora + Dynamic Masonry Debris + Aether Singularity 3D Vortex Lift!
+      // 9. Shatterable Relic Amphora + Dynamic Masonry Debris + Aether Singularity 3D Vortex Lift!
       const blastPos = api.triggerTestUrnBlast(0);
       api.stepSimulationTicks(24);
       const tPostBlast = api.getPhysicsTelemetry();
@@ -212,8 +354,11 @@ async function runPhysicsAnimVerification({ url, outDir }) {
     const allPassed =
       runtimeErrors.length === 0 &&
       results.rapierWasmActive === true &&
+      results.rig33AndTwist.passed &&
       results.stairFootIK.passed &&
       results.turnInPlace.passed &&
+      results.footSkatingAndModes.passed &&
+      results.anatomicalROMAndSmoothness.passed &&
       results.verletClothAndFootsteps.passed &&
       results.ragdollAndDroppedWeapons.passed &&
       results.dynamicPropsAndVortex.passed;
@@ -242,7 +387,7 @@ const getArg = (flag, fallback) => {
 
 runPhysicsAnimVerification({
   url: getArg('--url', 'http://127.0.0.1:5173'),
-  outDir: getArg('--out', './audit_artifacts/v4'),
+  outDir: getArg('--out', './audit_artifacts/v5'),
 })
   .then((r) => process.exit(r.passed ? 0 : 1))
   .catch((err) => {

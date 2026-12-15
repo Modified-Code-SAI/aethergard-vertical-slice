@@ -945,6 +945,7 @@ export class OTSCameraRig {
       maxSpeed?: number;
       localStrafeVel?: number;
       grounded?: boolean;
+      stridePhase?: number;
     }
   ): void {
     const safeDt = Math.min(dt, 0.05);
@@ -984,16 +985,18 @@ export class OTSCameraRig {
     // Decay casting recoil smoothly
     this.recoilPitch *= Math.exp(-12.5 * safeDt);
 
-    // Subtle stride-synced vertical weight bob when running on stone flagstones
+    // Subtle 1:1 stride-synced vertical weight bob locked to HeroAnimationEngine.stridePhase!
     const hSpeed = opts.horizSpeed ?? 0;
     const maxSpd = Math.max(1, opts.maxSpeed ?? 7.2);
     const speedNorm = Math.min(1.25, hSpeed / maxSpd);
-    if ((opts.grounded ?? true) && hSpeed > 0.6 && !opts.isDashing) {
+    if (opts.stridePhase !== undefined) {
+      this.stridePhase = opts.stridePhase;
+    } else if ((opts.grounded ?? true) && hSpeed > 0.6 && !opts.isDashing) {
       this.stridePhase += safeDt * (6.2 + speedNorm * 3.8);
     }
     const strideBobY =
-      (opts.grounded ?? true) && !opts.isDashing
-        ? Math.sin(this.stridePhase * 2.0) * 0.026 * Math.min(1, speedNorm)
+      (opts.grounded ?? true) && !opts.isDashing && hSpeed > 0.35
+        ? -Math.cos(this.stridePhase * 2.0) * 0.022 * Math.min(1, speedNorm)
         : 0;
 
     // Subtle grounded strafe/charge roll banking (~1.2 degrees max)
