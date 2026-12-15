@@ -5,7 +5,9 @@ import { AnalyticalFootIK } from '../characters/footIK';
 import { createHeroVisualRig, createTrainingDummyMesh, HeroVisualRig } from '../characters/heroRig';
 import { SecondarySpringPhysics } from '../characters/springPhysics';
 import { PBRMaterialPack } from '../materials/pbrForge';
+import { DynamicPropsSystem } from '../physics/dynamicProps';
 import { KinematicAgentBody, PhysicsWorld } from '../physics/physicsWorld';
+import { RagdollSystem } from '../physics/ragdollSystem';
 import {
   AbilityRuntimeState,
   AbilitySlot,
@@ -64,6 +66,10 @@ export interface TrainingDummyEntity {
   wobbleZ: number;
   wobbleVx: number;
   wobbleVz: number;
+  twistY: number;
+  twistVy: number;
+  bounceY: number;
+  bounceVy: number;
   recentDamage: { time: number; amount: number }[];
   dps: number;
 }
@@ -89,6 +95,9 @@ export interface ChampionEntity {
   // Live orientation & combat state
   yaw: number;
   prevYaw: number;
+  resolvedRootYaw: number;
+  aimYawDelta: number;
+  isTurningInPlace: boolean;
   aimPitch: number;
   hp: number;
   maxHp: number;
@@ -136,6 +145,8 @@ export class CombatSystem {
   public readonly dummies: TrainingDummyEntity[] = [];
   public readonly floatingNumbers: FloatingDamageNumber[] = [];
   public readonly killFeed: KillFeedEntry[] = [];
+  public readonly ragdolls: RagdollSystem;
+  public readonly dynamicProps: DynamicPropsSystem;
 
   public zeroCooldownMode = false;
   public captureProgress = 0; // -100..+100
@@ -170,6 +181,45 @@ export class CombatSystem {
     this.vfx = vfx;
     this.audio = audio;
     this.callbacks = callbacks;
+    this.ragdolls = new RagdollSystem(scene, physics, audio);
+    this.dynamicProps = new DynamicPropsSystem(scene, physics, materials, vfx, audio);
+  }
+
+  /**
+   * Plays 3D HRTF Foley & spawns a subtle flagstone dust puff on the exact frame
+   * AnalyticalFootIK registers a real boot heel-strike (replacing distance-timer footsteps!).
+   */
+  public emitHeelStrikeFoley(
+    champ: ChampionEntity,
+    footWorldPos: THREE.Vector3,
+    listenerPos: THREE.Vector3
+  ): void {
+    const horizSpeed = Math.hypot(champ.body.velocity.x, champ.body.velocity.z);
+    const occ = !this.physics.hasLineOfSight(listenerPos, footWorldPos);
+    const stepSound = champ.heroId === 'templar' ? 'step_plate' : 'step_boot';
+    const speedGain = champ.isTurningInPlace
+      ? 0.48
+      : THREE.MathUtils.clamp(horizSpeed / Math.max(1, champ.config.moveSpeed), 0.52, 1.15);
+    this.audio.play3D(stepSound, footWorldPos, {
+      gain: (champ.isPlayer ? 0.36 : 0.26) * speedGain,
+      occluded: occ,
+    });
+
+    if (horizSpeed > 3.6 && champ.body.grounded) {
+      this.vfx.particles.spawnBurst(footWorldPos.clone().add(new THREE.Vector3(0, 0.04, 0)), 3, {
+        speedMin: 0.3,
+        speedMax: 1.1,
+        sizeMin: 0.07,
+        sizeMax: 0.16,
+        lifeMin: 0.18,
+        lifeMax: 0.34,
+        spreadRadius: 0.08,
+        upBias: 0.4,
+        gravity: -1.6,
+        colorStart: [0.85, 0.78, 0.68],
+        colorEnd: [0.46, 0.42, 0.38],
+      });
+    }
   }
 
   public spawnChampion(opts: {
@@ -217,6 +267,11 @@ export class CombatSystem {
       this.scene.add(barrierMesh);
     }
 
+    const anim = new HeroAnimationEngine(27);
+    anim.syncYawImmediate(opts.yaw);
+    const springs = new SecondarySpringPhysics();
+    springs.resetClothToRig(rig);
+
     const champ: ChampionEntity = {
       id: opts.id,
       displayName: opts.displayName,
@@ -226,15 +281,18 @@ export class CombatSystem {
       config,
       body,
       rig,
-      anim: new HeroAnimationEngine(27),
+      anim,
       footIK: new AnalyticalFootIK(),
-      springs: new SecondarySpringPhysics(),
+      springs,
       weaponTrail,
       barrierMesh,
       barrierMat,
       barrierHitCursor: 0,
       yaw: opts.yaw,
       prevYaw: opts.yaw,
+      resolvedRootYaw: opts.yaw,
+      aimYawDelta: 0,
+      isTurningInPlace: false,
       aimPitch: 0,
       hp: config.maxHp,
       maxHp: config.maxHp,
@@ -274,6 +332,7 @@ export class CombatSystem {
    */
   public swapChampionHero(champ: ChampionEntity, nextHeroId: HeroId): void {
     if (champ.heroId === nextHeroId) return;
+    this.ragdolls.disposeRagdoll(champ.id);
     this.scene.remove(champ.rig.rootGroup);
     this.scene.remove(champ.weaponTrail.mesh);
     champ.weaponTrail.dispose();
@@ -322,6 +381,9 @@ export class CombatSystem {
     champ.meleeHitIds.clear();
     champ.cooldowns = { lmb: 0, rmb: 0, q: 0, f: 0, e: 0 };
     champ.ultCharge = Math.max(champ.ultCharge, 50);
+    champ.anim.syncYawImmediate(champ.yaw);
+    champ.footIK.resetLocks();
+    champ.springs.resetClothToRig(rig);
 
     this.vfx.spawnShockwave(champ.body.position, trailColor, 0.3, 2.2, 0.28);
     this.vfx.particles.spawnBurst(champ.body.position.clone().add(new THREE.Vector3(0, 0.9, 0)), 24, {
@@ -338,8 +400,22 @@ export class CombatSystem {
     this.audio.play3D('phase_blink', champ.body.position, { gain: 0.65 });
   }
 
+  public clearActiveEffects(): void {
+    for (const p of this.projectiles) {
+      this.scene.remove(p.mesh);
+      p.mesh.geometry.dispose();
+      p.mat.dispose();
+      this.scene.remove(p.ribbon.mesh);
+      p.ribbon.dispose();
+    }
+    this.projectiles.length = 0;
+    this.zones.length = 0;
+  }
+
   public spawnSandboxDummies(): void {
     this.clearDummies();
+    this.clearActiveEffects();
+    this.dynamicProps.resetProps();
     const spots: [string, number, number][] = [
       ['Iron Vanguard Dummy', 0, -2.5],
       ['Flank Target Dummy', -4.2, -5.5],
@@ -362,6 +438,10 @@ export class CombatSystem {
         wobbleZ: 0,
         wobbleVx: 0,
         wobbleVz: 0,
+        twistY: 0,
+        twistVy: 0,
+        bounceY: 0,
+        bounceVy: 0,
         recentDamage: [],
         dps: 0,
       });
@@ -381,6 +461,8 @@ export class CombatSystem {
     this.allyScore = 0;
     this.enemyScore = 0;
     this.matchWinner = null;
+    this.clearActiveEffects();
+    this.dynamicProps.resetProps();
     for (const c of this.champions) {
       this.respawnChampion(c);
     }
@@ -394,6 +476,7 @@ export class CombatSystem {
   }
 
   public respawnChampion(champ: ChampionEntity): void {
+    this.ragdolls.disposeRagdoll(champ.id);
     const idx = this.champions.filter((c) => c.team === champ.team).indexOf(champ);
     const offset = idx === 0 ? 0 : idx % 2 === 1 ? -1 : 1;
     const sp = this.getSpawnPoint(champ.team, offset);
@@ -406,8 +489,28 @@ export class CombatSystem {
     champ.shieldActive = false;
     champ.dashTimer = 0;
     champ.yaw = champ.team === 'ally' ? Math.PI : 0;
-    champ.springs.resetRagdoll(champ.rig);
+    champ.resolvedRootYaw = champ.yaw;
+    champ.rig.rootGroup.position.copy(sp);
+    champ.rig.rootGroup.rotation.y = champ.yaw;
+    champ.anim.syncYawImmediate(champ.yaw);
+    champ.footIK.resetLocks();
+    champ.springs.resetClothToRig(champ.rig);
     champ.weaponTrail.clear();
+  }
+
+  /**
+   * Deterministic helper used by Playwright verification to trigger a real lethal blast ragdoll
+   * & dropped weapon test on a target champion.
+   */
+  public triggerDeterministicElimination(
+    attacker: ChampionEntity,
+    victim: ChampionEntity,
+    impulseWorld: THREE.Vector3,
+    timeSec: number,
+    isHeadshot = false
+  ): void {
+    if (!victim.alive) this.respawnChampion(victim);
+    this.applyDamage(attacker, victim, victim.hp + 500, 'Solar Judgment', isHeadshot, impulseWorld, timeSec);
   }
 
   /**
@@ -521,6 +624,10 @@ export class CombatSystem {
         const destZ = THREE.MathUtils.clamp(startPos.z + dashVec.z * blinkDist, -20.5, 20.5);
         const destY = Math.max(startPos.y, this.physics.sampleGroundHeight(destX, destZ, startPos.y + 1.8));
         this.physics.teleportAgent(champ.body, new THREE.Vector3(destX, destY + 0.05, destZ));
+        champ.rig.rootGroup.position.copy(champ.body.position);
+        champ.footIK.resetLocks();
+        champ.springs.resetClothToRig(champ.rig);
+        this.physics.applyRadialBlastImpulse(champ.body.position, 4.2, 4.5, 0.4, false);
         this.vfx.spawnShockwave(champ.body.position, 0x38bdf8, 0.2, 2.4, 0.3);
         this.audio.play3D('phase_blink', champ.body.position, { gain: 0.85 });
         champ.abilityReleased = true;
@@ -736,6 +843,9 @@ export class CombatSystem {
           false
         );
         this.vfx.spawnShockwave(groundPos, 0xfbbf24, 0.5, 5.6, 0.45);
+        this.physics.applyRadialBlastImpulse(groundPos, 6.2, 8.2, 0.62, true);
+        this.dynamicProps.spawnImpactDebris(groundPos, new THREE.Vector3(0, 1, 0), 8, 2.8, 6.4);
+        this.dynamicProps.checkAndShatterUrnsInRadius(groundPos, 4.8, new THREE.Vector3(0, 1, 0), 6.8, timeSec);
         this.vfx.particles.spawnBurst(groundPos.clone().add(new THREE.Vector3(0, 0.25, 0)), 55, {
           speedMin: 2.5,
           speedMax: 8.5,
@@ -750,11 +860,14 @@ export class CombatSystem {
         this.audio.play3D('consecrate_slam', groundPos, { gain: 0.95, occluded });
         if (champ.isPlayer) this.callbacks.onPlayerShake(0.16);
       } else if (slot === 'e') {
-        // Solar Judgment Ultimate Impact with Stone-Pillar LOS Blast Cover!
+        // Solar Judgment Ultimate Impact with Stone-Pillar LOS Blast Cover & Dynamic Crater Rubble!
         const impactPos = champ.body.position.clone();
         impactPos.y = this.physics.sampleGroundHeight(impactPos.x, impactPos.z, impactPos.y + 3);
         const blastOrigin = impactPos.clone().add(new THREE.Vector3(0, 0.5, 0));
         this.vfx.spawnSpellImpactExplosion(impactPos, 'solar');
+        this.physics.applyRadialBlastImpulse(impactPos, 9.6, 13.5, 0.72, true);
+        this.dynamicProps.spawnImpactDebris(impactPos, new THREE.Vector3(0, 1, 0), 18, 4.2, 9.5);
+        this.dynamicProps.checkAndShatterUrnsInRadius(impactPos, 7.8, new THREE.Vector3(0, 1, 0), 9.2, timeSec);
         this.audio.play3D('solar_judgment', impactPos, { gain: 1.0, occluded });
         champ.shield = Math.min(champ.maxShield + 900, champ.shield + 900);
 
@@ -931,6 +1044,14 @@ export class CombatSystem {
             this.damageDummy(c, dummy, 420, c.dashDir, timeSec);
           }
         }
+        // Shatter any Relic Amphorae smashed during Valiant Charge bull-rush!
+        this.dynamicProps.checkAndShatterUrnsInRadius(
+          c.body.position.clone().add(new THREE.Vector3(0, 0.7, 0)),
+          1.35,
+          c.dashDir,
+          10.5,
+          timeSec
+        );
       }
 
       // Advance active ability cast timeline + continuous multi-frame swept blade hitboxes!
@@ -955,23 +1076,7 @@ export class CombatSystem {
           c.abilityReleased = false;
         }
       }
-
-      // Hero-specific Foley footsteps on Citadel flagstones (heavy plate vs leather boots)
-      const horizSpeed = Math.hypot(c.body.velocity.x, c.body.velocity.z);
-      if (c.body.grounded && horizSpeed > 1.65) {
-        c.footstepDistAccum += horizSpeed * dt;
-        const strideLength = c.heroId === 'templar' ? 2.35 : 2.05;
-        if (c.footstepDistAccum >= strideLength) {
-          c.footstepDistAccum = 0;
-          const occ = !this.physics.hasLineOfSight(listenerPos, c.body.position);
-          const stepSound = c.heroId === 'templar' ? 'step_plate' : 'step_boot';
-          const speedGain = THREE.MathUtils.clamp(horizSpeed / c.config.moveSpeed, 0.55, 1.15);
-          this.audio.play3D(stepSound, c.body.position, {
-            gain: (c.isPlayer ? 0.36 : 0.28) * speedGain,
-            occluded: occ,
-          });
-        }
-      }
+      // Note: Exact heel-strike footsteps are now emitted 1:1 by AnalyticalFootIK via emitHeelStrikeFoley()!
     }
 
     // 2. Step CCD Projectiles!
@@ -980,16 +1085,23 @@ export class CombatSystem {
     // 3. Step Persistent Runic Zones (Consecration & Singularity!)
     this.stepZones(dt, timeSec);
 
-    // 4. Step Sandbox Target Dummy Spring Wobble & Rolling DPS
+    // 4. Step Sandbox Target Dummy Multi-Axis Spring Wobble (Tilt + Twist Torque + Vertical Bounce!)
     for (const d of this.dummies) {
-      // Damped harmonic wobble spring
-      const k = 110;
-      const damp = 10;
+      const k = 112;
+      const damp = 9.2;
       d.wobbleVx += (-k * d.wobbleX - damp * d.wobbleVx) * dt;
       d.wobbleVz += (-k * d.wobbleZ - damp * d.wobbleVz) * dt;
       d.wobbleX += d.wobbleVx * dt;
       d.wobbleZ += d.wobbleVz * dt;
-      d.wobblePivot.rotation.set(d.wobbleZ, 0, -d.wobbleX);
+
+      d.twistVy += (-88 * d.twistY - 7.5 * d.twistVy) * dt;
+      d.twistY += d.twistVy * dt;
+
+      d.bounceVy += (-180 * d.bounceY - 14 * d.bounceVy) * dt;
+      d.bounceY += d.bounceVy * dt;
+
+      d.wobblePivot.rotation.set(d.wobbleZ, d.twistY, -d.wobbleX);
+      d.wobblePivot.position.y = 0.16 + Math.max(-0.04, d.bounceY);
 
       // Compute rolling 3-second DPS window
       const cutoff = timeSec - 3.0;
@@ -1079,6 +1191,10 @@ export class CombatSystem {
       liveTip.addScaledVector(bladeAxis.normalize(), 0.55);
     }
 
+    // Shatter any Relic Amphorae caught in Dawnbreaker's blade arc!
+    const sweepMid = attackerChest.clone().lerp(sweepTip, 0.62);
+    this.dynamicProps.checkAndShatterUrnsInRadius(sweepMid, 1.45, forward, hitStep === 2 ? 9.5 : 7.0, timeSec);
+
     let hitAnyNew = false;
 
     for (const other of this.champions) {
@@ -1105,9 +1221,10 @@ export class CombatSystem {
         if (toAttacker.lengthSq() > 0.001 && toAttacker.normalize().dot(otherFwd) > 0.37) {
           const clashPos = victimChest.clone().addScaledVector(otherFwd, 1.35);
           this.absorbAegisShieldHit(champ, other, clashPos, cleaveDamage, timeSec);
-          // Physical steel-on-shield recoil nudges attacker slightly back
+          // Physical steel-on-shield recoil nudges attacker back & triggers weapon arm clash spring!
           champ.body.velocity.x -= forward.x * 3.4;
           champ.body.velocity.z -= forward.z * 3.4;
+          champ.anim.triggerWeaponRecoil(1.35, false);
           if (champ.isPlayer) this.callbacks.onPlayerShake(0.14);
           continue;
         }
@@ -1142,6 +1259,7 @@ export class CombatSystem {
     if (hitAnyNew) {
       if (!champ.meleeHitPlayed) {
         champ.meleeHitPlayed = true;
+        champ.anim.triggerWeaponRecoil(hitStep === 2 ? 1.25 : 0.85, false);
         this.audio.play3D('sword_hit', champ.body.position, { gain: 0.92 });
         if (champ.isPlayer) {
           this.callbacks.onPlayerShake(hitStep === 2 ? 0.16 : 0.09);
@@ -1205,6 +1323,7 @@ export class CombatSystem {
     const shieldNormal = new THREE.Vector3(Math.sin(defender.yaw), 0.22, Math.cos(defender.yaw)).normalize();
     defender.shield = Math.max(0, defender.shield - damage);
     defender.shieldRegenDelay = 2.2;
+    defender.anim.triggerWeaponRecoil(THREE.MathUtils.clamp(damage / 350, 0.55, 1.55), true);
 
     if (defender.shield <= 0) {
       // Dramatic Aegis Shield Break!
@@ -1213,6 +1332,7 @@ export class CombatSystem {
       if (defender.barrierMesh) defender.barrierMesh.visible = false;
       this.audio.play3D('shield_break', hitPos, { gain: 1.0 });
       this.vfx.spawnShockwave(hitPos, 0xfbbf24, 0.35, 3.8, 0.42);
+      this.physics.applyRadialBlastImpulse(hitPos, 5.5, 6.5, 0.45, false);
       this.vfx.particles.spawnBurst(hitPos, 48, {
         speedMin: 3.0,
         speedMax: 9.5,
@@ -1341,13 +1461,28 @@ export class CombatSystem {
         }
       }
 
-      // D. Continuous Collision Detection (CCD) Segment Sweep Against Arena Geometry!
+      // D. Continuous Collision Detection (CCD) Segment Sweep Against Arena Geometry & Relic Urns!
       if (!exploded) {
-        if (this.physics.sweepWorldSegment(p.prevPos, p.pos, this.tmpVecA, this.tmpNormal)) {
+        const hitUrns = this.dynamicProps.checkAndShatterUrnsInRadius(
+          p.pos,
+          p.radius + 0.25,
+          p.vel.clone().normalize(),
+          p.splashRadius > 0 ? 10.5 : 6.8,
+          timeSec
+        );
+        if (hitUrns > 0) {
+          if (p.splashRadius > 0) {
+            this.detonateSplash(owner, p, p.pos, timeSec, listenerPos);
+          } else {
+            this.vfx.spawnSpellImpactExplosion(p.pos, p.kind === 'enemy_astral' ? 'enemy' : 'astral');
+          }
+          exploded = true;
+        } else if (this.physics.sweepWorldSegment(p.prevPos, p.pos, this.tmpVecA, this.tmpNormal)) {
           if (p.splashRadius > 0) {
             this.detonateSplash(owner, p, this.tmpVecA, timeSec, listenerPos);
           } else {
             this.vfx.spawnSpellImpactExplosion(this.tmpVecA, p.kind === 'enemy_astral' ? 'enemy' : 'astral');
+            this.dynamicProps.spawnImpactDebris(this.tmpVecA, this.tmpNormal, 3, 2.2, 5.4);
             this.audio.play3D('astral_bolt', this.tmpVecA, { gain: 0.38, pitchBias: 1.35 });
           }
           exploded = true;
@@ -1381,6 +1516,25 @@ export class CombatSystem {
             ? 'solar'
             : 'astral';
     this.vfx.spawnSpellImpactExplosion(hitPos, expKind);
+
+    // Blast existing dynamic Rapier bodies FIRST, then erupt fresh masonry rubble & shatter courtyard amphorae!
+    const debrisCount = p.kind === 'supernova' ? 18 : p.kind === 'pyroclasm' ? 10 : 5;
+    const peakBlast = p.kind === 'supernova' ? 14.5 : p.kind === 'pyroclasm' ? 9.5 : 6.0;
+    this.physics.applyRadialBlastImpulse(hitPos, p.splashRadius + 2.2, peakBlast, 0.68, true);
+    this.dynamicProps.spawnImpactDebris(
+      hitPos,
+      new THREE.Vector3(0, 1, 0),
+      debrisCount,
+      p.kind === 'supernova' ? 4.2 : 2.8,
+      p.kind === 'supernova' ? 10.2 : 7.2
+    );
+    this.dynamicProps.checkAndShatterUrnsInRadius(
+      hitPos,
+      p.splashRadius * 0.95,
+      new THREE.Vector3(0, 1, 0),
+      peakBlast * 0.8,
+      timeSec
+    );
 
     const occ = !this.physics.hasLineOfSight(listenerPos, hitPos);
     if (p.kind === 'supernova') {
@@ -1427,8 +1581,9 @@ export class CombatSystem {
       z.tickTimer -= dt;
       const owner = this.champions.find((c) => c.id === z.ownerId) ?? null;
 
-      // Singularity continuous inward gravity pull scaled by victim's physical mass!
+      // Singularity continuous 3D gravity vortex: pulls champions AND lifts/swirls rubble, weapons, ragdolls & capes!
       if (z.kind === 'singularity') {
+        this.physics.applyVortexForceField(z.pos, z.radius + 1.8, 16.5, 11.5, 11.0, dt);
         for (const c of this.champions) {
           if (!c.alive || c.team === z.team) continue;
           const toCenter = z.pos.clone().sub(c.body.position);
@@ -1518,7 +1673,7 @@ export class CombatSystem {
     if (scaledKnock.y > 1.6) victim.body.grounded = false;
 
     // Trigger directional spine hit-flinch spring in victim's local frame!
-    const invQ = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), -victim.yaw);
+    const invQ = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), -victim.resolvedRootYaw);
     const localHit = scaledKnock.clone().applyQuaternion(invQ);
     if (localHit.lengthSq() < 0.01) localHit.set(0, 0, -1);
     localHit.normalize();
@@ -1543,7 +1698,18 @@ export class CombatSystem {
       victim.deaths++;
       victim.shieldActive = false;
       if (victim.barrierMesh) victim.barrierMesh.visible = false;
-      victim.springs.startRagdoll(localHit.x, localHit.z);
+      victim.weaponTrail.clear();
+
+      // Seamless live-pose handoff into true 11-body Rapier3D articulated ragdoll + physical dropped weapons!
+      this.ragdolls.activateRagdoll({
+        champId: victim.id,
+        heroId: victim.heroId,
+        rig: victim.rig,
+        massKg: victim.config.massKg,
+        linearVelWorld: victim.body.velocity.clone(),
+        lethalImpulseWorld: scaledKnock.clone(),
+        isHeadshot: isCrit,
+      });
       attacker.kills++;
 
       this.killFeed.unshift({
@@ -1578,8 +1744,11 @@ export class CombatSystem {
     dummy.hp -= amount;
     if (dummy.hp <= 0) dummy.hp = dummy.maxHp;
     dummy.recentDamage.push({ time: timeSec, amount });
-    dummy.wobbleVx += hitDir.x * 7.2;
-    dummy.wobbleVz += hitDir.z * 7.2;
+    const mult = isCrit ? 1.45 : 1.0;
+    dummy.wobbleVx += hitDir.x * 7.6 * mult;
+    dummy.wobbleVz += hitDir.z * 7.6 * mult;
+    dummy.twistVy += (hitDir.x * 0.7 - hitDir.z * 0.4) * 9.5 * mult;
+    dummy.bounceVy += (isCrit ? 1.15 : 0.55);
     attacker.damageDealt += amount;
     attacker.ultCharge = Math.min(100, attacker.ultCharge + amount * 0.025);
 

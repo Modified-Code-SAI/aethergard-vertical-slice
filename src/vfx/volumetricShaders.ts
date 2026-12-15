@@ -428,10 +428,20 @@ export class RibbonTrail {
         uniform float uIntensity;
         varying vec2 vUv;
         void main() {
-          float ageFade = pow(max(1.0 - vUv.x, 1e-4), 1.8);
-          float edgeHot = smoothstep(0.0, 0.85, vUv.y);
-          float alpha = clamp(ageFade * (0.18 + edgeHot * 0.62) * 0.58, 0.0, 1.0);
-          vec3 col = clamp(mix(uColor, vec3(1.0, 0.98, 0.92), (edgeHot * edgeHot) * 0.55) * (uIntensity * 0.72), vec3(0.0), vec3(4.2));
+          float headFade = smoothstep(0.0, 0.14, vUv.x);
+          float tailFade = pow(max(1.0 - vUv.x, 1e-4), 2.2);
+          float ageFade = headFade * tailFade;
+          float tipEdge = smoothstep(1.0, 0.80, vUv.y);
+          float gripEdge = smoothstep(0.08 + vUv.x * 0.42, 0.62, vUv.y);
+          float widthMask = gripEdge * tipEdge;
+          float bladeCore = smoothstep(0.52, 0.84, vUv.y) * smoothstep(1.0, 0.84, vUv.y);
+          float streak = 0.72 + 0.28 * sin(vUv.y * 34.0 - vUv.x * 10.0);
+          float alpha = clamp(ageFade * widthMask * (0.42 + bladeCore * 0.95) * streak * 0.82, 0.0, 1.0);
+          vec3 col = clamp(
+            mix(uColor, vec3(1.0, 0.98, 0.90), bladeCore * 0.78) * (uIntensity * 0.82),
+            vec3(0.0),
+            vec3(4.5)
+          );
           gl_FragColor = vec4(col, alpha);
         }
       `,

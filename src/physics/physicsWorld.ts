@@ -2,6 +2,37 @@ import RAPIER from '@dimforge/rapier3d-compat';
 import * as THREE from 'three';
 import { StaticBoxCollider } from '../world/citadelArena';
 
+export const COLLISION_GROUP = {
+  WORLD: 0x0001,
+  AGENT: 0x0002,
+  RAGDOLL: 0x0004,
+  DEBRIS: 0x0008,
+} as const;
+
+export function makeCollisionGroups(membership: number, filter: number): number {
+  return ((membership & 0xffff) << 16) | (filter & 0xffff);
+}
+
+export type DynamicBodyKind = 'ragdoll' | 'weapon' | 'debris' | 'urnShard';
+
+export interface DynamicBodyEntry {
+  id: string;
+  body: RAPIER.RigidBody;
+  kind: DynamicBodyKind;
+  radius: number;
+}
+
+export interface TransientForceField {
+  kind: 'blast' | 'vortex';
+  origin: THREE.Vector3;
+  radius: number;
+  strength: number;
+  swirl: number;
+  lift: number;
+  age: number;
+  maxAge: number;
+}
+
 export interface KinematicAgentBody {
   id: string;
   body: RAPIER.RigidBody | null;
@@ -14,6 +45,8 @@ export interface KinematicAgentBody {
   position: THREE.Vector3; // feet position in world space
   prevPosition: THREE.Vector3;
   velocity: THREE.Vector3;
+  prevVelocity: THREE.Vector3;
+  acceleration: THREE.Vector3;
   grounded: boolean;
   coyoteTimer: number;
   wasGrounded: boolean;
@@ -33,9 +66,13 @@ export interface AgentStepOptions {
 export class PhysicsWorld {
   public readonly world: RAPIER.World | null;
   public readonly collisionMesh: THREE.Mesh;
+  public readonly activeForceFields: TransientForceField[] = [];
   private readonly boxColliders: StaticBoxCollider[];
   private readonly raycaster = new THREE.Raycaster();
   private readonly agents = new Map<string, KinematicAgentBody>();
+  private readonly dynamicBodies = new Map<string, DynamicBodyEntry>();
+  private readonly tmpForceVec = new THREE.Vector3();
+  private readonly tmpBodyPos = new THREE.Vector3();
 
   private constructor(
     world: RAPIER.World | null,
@@ -56,11 +93,16 @@ export class PhysicsWorld {
     try {
       await RAPIER.init();
       world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
+      const worldGroups = makeCollisionGroups(
+        COLLISION_GROUP.WORLD,
+        COLLISION_GROUP.WORLD | COLLISION_GROUP.AGENT | COLLISION_GROUP.RAGDOLL | COLLISION_GROUP.DEBRIS
+      );
       for (const box of boxColliders) {
         const desc = RAPIER.ColliderDesc.cuboid(box.hx, box.hy, box.hz)
           .setTranslation(box.cx, box.cy, box.cz)
-          .setFriction(0.6)
-          .setRestitution(0.0);
+          .setFriction(0.68)
+          .setRestitution(0.12)
+          .setCollisionGroups(worldGroups);
         world.createCollider(desc);
       }
     } catch {
@@ -69,6 +111,204 @@ export class PhysicsWorld {
     }
 
     return new PhysicsWorld(world, boxColliders, collisionMesh);
+  }
+
+  public registerDynamicBody(
+    id: string,
+    body: RAPIER.RigidBody,
+    kind: DynamicBodyKind,
+    radius = 0.2
+  ): void {
+    this.dynamicBodies.set(id, { id, body, kind, radius });
+  }
+
+  public unregisterDynamicBody(id: string): void {
+    this.dynamicBodies.delete(id);
+  }
+
+  public getDynamicBodies(): IterableIterator<DynamicBodyEntry> {
+    return this.dynamicBodies.values();
+  }
+
+  public getDynamicBodyCount(): number {
+    return this.dynamicBodies.size;
+  }
+
+  /**
+   * Emits a physically attenuated 3D radial blast impulse (with BVH pillar LOS occlusion)
+   * affecting ALL registered Rapier3D dynamic bodies (ragdolls, dropped weapons, masonry debris,
+   * urn shards) AND broadcasts a short shockwave field to Verlet champion capes & floating gear!
+   */
+  public applyRadialBlastImpulse(
+    origin: THREE.Vector3,
+    radius: number,
+    peakImpulse: number,
+    liftBias = 0.55,
+    checkLOS = true
+  ): void {
+    this.activeForceFields.push({
+      kind: 'blast',
+      origin: origin.clone(),
+      radius: Math.max(radius, 1.5),
+      strength: peakImpulse,
+      swirl: 0,
+      lift: liftBias,
+      age: 0,
+      maxAge: 0.24,
+    });
+
+    if (!this.world) return;
+    const blastOrigin = this.tmpForceVec.copy(origin);
+    blastOrigin.y += 0.35;
+
+    for (const entry of this.dynamicBodies.values()) {
+      if (!entry.body.isValid()) continue;
+      const t = entry.body.translation();
+      this.tmpBodyPos.set(t.x, t.y, t.z);
+      const dx = t.x - origin.x;
+      const dy = t.y - origin.y;
+      const dz = t.z - origin.z;
+      const dist = Math.hypot(dx, dy, dz);
+      if (dist > radius || dist < 0.01) continue;
+
+      if (checkLOS && dist > 1.35 && !this.hasLineOfSight(blastOrigin, this.tmpBodyPos)) {
+        continue;
+      }
+
+      const falloff = Math.pow(1 - dist / radius, 1.35);
+      const nx = dx / dist;
+      const nz = dz / dist;
+      const ny = Math.max(liftBias, dy / dist + liftBias * 0.65);
+      const len = Math.hypot(nx, ny, nz) || 1;
+      // Use true rigid-body mass & clamp delta-V so 17g stone shards and 135kg ragdolls both fly realistically!
+      const mass = Math.max(0.005, entry.body.mass());
+      const maxDeltaV = entry.kind === 'ragdoll' ? 9.5 : 15.5;
+      const deltaV = Math.min(maxDeltaV, peakImpulse * falloff * (entry.kind === 'ragdoll' ? 0.62 : 1.05));
+      const mag = deltaV * mass;
+
+      entry.body.wakeUp();
+      entry.body.applyImpulse(
+        { x: (nx / len) * mag, y: (ny / len) * mag, z: (nz / len) * mag },
+        true
+      );
+      entry.body.applyTorqueImpulse(
+        {
+          x: (nz * 0.5 - 0.15) * mag * 0.12,
+          y: ((nx - nz) * 0.4) * mag * 0.10,
+          z: (-nx * 0.5 + 0.15) * mag * 0.12,
+        },
+        true
+      );
+    }
+  }
+
+  /**
+   * Continuous 3D centripetal suction + orbital swirl + arcane levitation force field
+   * (driven by Aether Singularity) smoothly orbiting debris, dropped weapons, ragdolls & capes!
+   */
+  public applyVortexForceField(
+    center: THREE.Vector3,
+    radius: number,
+    pullStrength: number,
+    swirlStrength: number,
+    liftStrength: number,
+    dt: number
+  ): void {
+    // Refresh or insert active vortex field for Verlet cloth coupling
+    const existing = this.activeForceFields.find(
+      (f) => f.kind === 'vortex' && f.origin.distanceToSquared(center) < 0.5
+    );
+    if (existing) {
+      existing.age = 0;
+      existing.maxAge = 0.12;
+      existing.strength = pullStrength;
+      existing.swirl = swirlStrength;
+      existing.lift = liftStrength;
+    } else {
+      this.activeForceFields.push({
+        kind: 'vortex',
+        origin: center.clone(),
+        radius,
+        strength: pullStrength,
+        swirl: swirlStrength,
+        lift: liftStrength,
+        age: 0,
+        maxAge: 0.12,
+      });
+    }
+
+    if (!this.world) return;
+    for (const entry of this.dynamicBodies.values()) {
+      if (!entry.body.isValid()) continue;
+      const t = entry.body.translation();
+      const dx = center.x - t.x;
+      const dz = center.z - t.z;
+      const horizDist = Math.hypot(dx, dz);
+      if (horizDist > radius) continue;
+
+      const invR = horizDist > 0.12 ? 1 / horizDist : 0;
+      const rx = dx * invR;
+      const rz = dz * invR;
+      // Tangential swirl perpendicular to radial vector
+      const tx = -rz;
+      const tz = rx;
+
+      const falloff = 0.35 + 0.65 * (1 - horizDist / radius);
+      // Aerodynamic velocity-coupled cyclone: converges smoothly into a 1.4-2.8m hovering swirl (never shoots into orbit!)
+      const orbitRadiusTarget = entry.kind === 'ragdoll' ? 1.4 : 1.15;
+      const radialBias = horizDist > orbitRadiusTarget ? 1.0 : -0.35;
+      const targetHeight = center.y + 1.35 + Math.sin(horizDist * 1.6 + t.x) * 0.55;
+      const desiredVx = (rx * pullStrength * 0.42 * radialBias + tx * swirlStrength * 0.62) * falloff;
+      const desiredVz = (rz * pullStrength * 0.42 * radialBias + tz * swirlStrength * 0.62) * falloff;
+      const desiredVy = THREE.MathUtils.clamp((targetHeight - t.y) * 3.8 + liftStrength * 0.14, -4.0, 5.5) * falloff;
+
+      const curV = entry.body.linvel();
+      const mass = Math.max(0.005, entry.body.mass());
+      const coupling = (entry.kind === 'ragdoll' ? 3.2 : 6.2) * dt;
+      const ix = THREE.MathUtils.clamp((desiredVx - curV.x) * coupling, -2.5, 2.5) * mass;
+      const iy = THREE.MathUtils.clamp((desiredVy - curV.y) * coupling + 9.81 * dt * 0.85, -2.5, 3.0) * mass;
+      const iz = THREE.MathUtils.clamp((desiredVz - curV.z) * coupling, -2.5, 2.5) * mass;
+
+      entry.body.wakeUp();
+      entry.body.applyImpulse({ x: ix, y: iy, z: iz }, true);
+      entry.body.applyTorqueImpulse(
+        { x: tx * 0.08 * mass * dt, y: 0.45 * mass * dt, z: tz * 0.08 * mass * dt },
+        true
+      );
+    }
+  }
+
+  /**
+   * Samples total transient world-space force field acceleration at an arbitrary 3D point
+   * (used by Verlet capes & floating arcane gear to react to nearby explosions & vortices!).
+   */
+  public sampleForceFieldAt(pos: THREE.Vector3, outAccel: THREE.Vector3): void {
+    outAccel.set(0, 0, 0);
+    for (const f of this.activeForceFields) {
+      const dx = pos.x - f.origin.x;
+      const dy = pos.y - f.origin.y;
+      const dz = pos.z - f.origin.z;
+      const dist = Math.hypot(dx, dy, dz);
+      if (dist > f.radius || dist < 0.05) continue;
+      const falloff = 1 - dist / f.radius;
+      if (f.kind === 'blast') {
+        const env = 1 - f.age / Math.max(0.01, f.maxAge);
+        const mag = f.strength * falloff * env * 2.1;
+        outAccel.x += (dx / dist) * mag;
+        outAccel.y += Math.max(f.lift, dy / dist) * mag * 0.65;
+        outAccel.z += (dz / dist) * mag;
+      } else {
+        // Vortex inward suction + swirl
+        const horiz = Math.hypot(dx, dz) || 1;
+        const rx = -dx / horiz;
+        const rz = -dz / horiz;
+        const tx = -rz;
+        const tz = rx;
+        outAccel.x += (rx * f.strength + tx * f.swirl) * falloff * 0.95;
+        outAccel.y += f.lift * falloff * 0.45;
+        outAccel.z += (rz * f.strength + tz * f.swirl) * falloff * 0.95;
+      }
+    }
   }
 
   public createKinematicAgent(
@@ -92,16 +332,23 @@ export class PhysicsWorld {
         startPos.z
       );
       body = this.world.createRigidBody(bodyDesc);
-      const colliderDesc = RAPIER.ColliderDesc.capsule(halfHeight, radius);
+      const agentGroups = makeCollisionGroups(
+        COLLISION_GROUP.AGENT,
+        COLLISION_GROUP.WORLD | COLLISION_GROUP.DEBRIS
+      );
+      const colliderDesc = RAPIER.ColliderDesc.capsule(halfHeight, radius).setCollisionGroups(
+        agentGroups
+      );
       collider = this.world.createCollider(colliderDesc, body);
 
       controller = this.world.createCharacterController(0.03);
       controller.setUp({ x: 0, y: 1, z: 0 });
       controller.setMaxSlopeClimbAngle((45 * Math.PI) / 180);
       controller.setMinSlopeSlideAngle((50 * Math.PI) / 180);
-      controller.enableAutostep(0.32, 0.24, true);
+      controller.enableAutostep(0.32, 0.24, false);
       controller.enableSnapToGround(0.36);
-      controller.setApplyImpulsesToDynamicBodies(false);
+      controller.setCharacterMass(massKg);
+      controller.setApplyImpulsesToDynamicBodies(true);
     }
 
     const agent: KinematicAgentBody = {
@@ -116,6 +363,8 @@ export class PhysicsWorld {
       position: startPos.clone(),
       prevPosition: startPos.clone(),
       velocity: new THREE.Vector3(),
+      prevVelocity: new THREE.Vector3(),
+      acceleration: new THREE.Vector3(),
       grounded: true,
       coyoteTimer: 0.11,
       wasGrounded: true,
@@ -141,15 +390,19 @@ export class PhysicsWorld {
     agent.position.copy(pos);
     agent.prevPosition.copy(pos);
     agent.velocity.set(0, 0, 0);
+    agent.prevVelocity.set(0, 0, 0);
+    agent.acceleration.set(0, 0, 0);
+    agent.grounded = true;
+    agent.wasGrounded = true;
     agent.landingRecoverTimer = 0;
     if (agent.body) {
       agent.body.setNextKinematicTranslation({
         x: pos.x,
-        y: pos.y + agent.footOffset,
+        y: pos.y + agent.footOffset + 0.015,
         z: pos.z,
       });
       agent.body.setTranslation(
-        { x: pos.x, y: pos.y + agent.footOffset, z: pos.z },
+        { x: pos.x, y: pos.y + agent.footOffset + 0.015, z: pos.z },
         true
       );
     }
@@ -158,6 +411,7 @@ export class PhysicsWorld {
   public snapshotPrevious(): void {
     for (const agent of this.agents.values()) {
       agent.prevPosition.copy(agent.position);
+      agent.prevVelocity.copy(agent.velocity);
     }
   }
 
@@ -279,16 +533,30 @@ export class PhysicsWorld {
     agent.velocity.y = Math.max(-30, agent.velocity.y + grav * dt);
     const preImpactVy = agent.velocity.y;
 
+    const safeDt = Math.max(dt, 0.001);
+    const updateAcceleration = () => {
+      const rawAx = THREE.MathUtils.clamp((agent.velocity.x - agent.prevVelocity.x) / safeDt, -55, 55);
+      const rawAy = THREE.MathUtils.clamp((agent.velocity.y - agent.prevVelocity.y) / safeDt, -55, 55);
+      const rawAz = THREE.MathUtils.clamp((agent.velocity.z - agent.prevVelocity.z) / safeDt, -55, 55);
+      const blend = 1 - Math.exp(-16 * safeDt);
+      agent.acceleration.x = THREE.MathUtils.lerp(agent.acceleration.x, rawAx, blend);
+      agent.acceleration.y = THREE.MathUtils.lerp(agent.acceleration.y, rawAy, blend);
+      agent.acceleration.z = THREE.MathUtils.lerp(agent.acceleration.z, rawAz, blend);
+    };
+
     if (agent.controller && agent.collider && agent.body) {
       const desiredMove = {
         x: agent.velocity.x * dt,
         y: agent.velocity.y * dt,
         z: agent.velocity.z * dt,
       };
+      // Collide champion controller strictly against WORLD architecture so tiny rubble/ragdolls never snag movement!
+      const worldOnlyFilter = makeCollisionGroups(COLLISION_GROUP.AGENT, COLLISION_GROUP.WORLD);
       agent.controller.computeColliderMovement(
         agent.collider,
         desiredMove,
-        RAPIER.QueryFilterFlags.EXCLUDE_KINEMATIC
+        RAPIER.QueryFilterFlags.EXCLUDE_KINEMATIC,
+        worldOnlyFilter
       );
       const corrected = agent.controller.computedMovement();
       const curT = agent.body.translation();
@@ -332,6 +600,7 @@ export class PhysicsWorld {
       } else {
         agent.position.set(nextX, footY, nextZ);
       }
+      updateAcceleration();
       return { jumped, landed, landSpeed };
     }
 
@@ -396,6 +665,7 @@ export class PhysicsWorld {
 
     agent.landImpact = Math.max(0, agent.landImpact - dt * 4.5);
     agent.position.set(nx, ny, nz);
+    updateAcceleration();
     return { jumped, landed, landSpeed };
   }
 
@@ -499,10 +769,50 @@ export class PhysicsWorld {
           syncBody(a);
         }
       }
+
+      // 3. Running / dashing boots physically kick nearby masonry debris, pottery shards & fallen weapons!
+      if (this.world && this.dynamicBodies.size > 0) {
+        const horizSpd = Math.hypot(a.velocity.x, a.velocity.z);
+        if (horizSpd > 1.2) {
+          const kickRange = a.radius + 0.42;
+          const kickRangeSq = kickRange * kickRange;
+          for (const entry of this.dynamicBodies.values()) {
+            if (!entry.body.isValid()) continue;
+            const t = entry.body.translation();
+            if (t.y < a.position.y - 0.15 || t.y > a.position.y + 1.15) continue;
+            const dx = t.x - a.position.x;
+            const dz = t.z - a.position.z;
+            const dSq = dx * dx + dz * dz;
+            if (dSq < kickRangeSq && dSq > 0.0004) {
+              const dist = Math.sqrt(dSq);
+              const nx = dx / dist;
+              const nz = dz / dist;
+              const mass = Math.min(entry.body.mass(), 8.0);
+              const kickScale = (entry.kind === 'ragdoll' ? 0.18 : 0.65) * Math.min(horizSpd, 14) * mass * 0.06;
+              entry.body.wakeUp();
+              entry.body.applyImpulse(
+                {
+                  x: (nx * 0.65 + (a.velocity.x / horizSpd) * 0.55) * kickScale,
+                  y: kickScale * 0.35,
+                  z: (nz * 0.65 + (a.velocity.z / horizSpd) * 0.55) * kickScale,
+                },
+                true
+              );
+            }
+          }
+        }
+      }
     }
   }
 
-  public stepWorld(): void {
+  public stepWorld(dt = 1 / 60): void {
+    for (let i = this.activeForceFields.length - 1; i >= 0; i--) {
+      const f = this.activeForceFields[i];
+      f.age += dt;
+      if (f.age >= f.maxAge) {
+        this.activeForceFields.splice(i, 1);
+      }
+    }
     this.world?.step();
   }
 

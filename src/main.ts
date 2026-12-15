@@ -7,6 +7,7 @@ import { createAAARenderer } from './engine/renderer';
 import { AIDirector } from './gameplay/aiDirector';
 import { ChampionEntity, CombatSystem } from './gameplay/combatSystem';
 import { createPBRMaterialPack } from './materials/pbrForge';
+import { PhysicsDebugOverlay } from './physics/physicsDebug';
 import { OTSCameraRig, PhysicsWorld } from './physics/physicsWorld';
 import { AbilitySlot, HeroId, HudSnapshot, MatchMode, MinimapEntity } from './types/game';
 import { NeoDarkHUD } from './ui/hud';
@@ -25,6 +26,33 @@ declare global {
       swapHero: (heroId: HeroId) => void;
       setMode: (mode: MatchMode) => void;
       triggerShowcaseCast: (slot: AbilitySlot) => void;
+      setPhysicsDebug: (enabled: boolean) => void;
+      teleportPlayer: (x: number, y: number, z: number, yaw?: number) => void;
+      setPlayerYaw: (yaw: number) => void;
+      setSyntheticKey: (code: string, down: boolean) => void;
+      triggerTestElimination: (targetId?: string, pos?: [number, number, number]) => void;
+      respawnAll: () => void;
+      triggerTestUrnBlast: (urnIndex?: number) => [number, number, number];
+      triggerTestVortexAt: (x: number, y: number, z: number) => void;
+      stepSimulationTicks: (ticks: number) => void;
+      getPhysicsTelemetry: () => {
+        rapierWasmActive: boolean;
+        dynamicBodyCount: number;
+        playerPos: [number, number, number];
+        playerAimYaw: number;
+        playerRootYaw: number;
+        playerAimYawDelta: number;
+        playerTurningInPlace: boolean;
+        leftFootY: number;
+        rightFootY: number;
+        leftFootLocked: boolean;
+        rightFootLocked: boolean;
+        pelvisDrop: number;
+        minClothClearance: number;
+        heelStrikesCount: number;
+        ragdoll: ReturnType<CombatSystem['ragdolls']['getTelemetry']>;
+        props: ReturnType<CombatSystem['dynamicProps']['getStats']>;
+      };
     };
   }
 }
@@ -51,11 +79,12 @@ async function bootAethergard(): Promise<void> {
   gfx.scene.add(arena.group);
   const physics = await PhysicsWorld.create(arena.boxColliders, arena.collisionMesh);
 
-  // 4. Initialize GPU Soft Particles, Volumetric VFX Manager & Studio 3D HRTF Audio Engine
+  // 4. Initialize GPU Soft Particles, Volumetric VFX Manager, Studio 3D HRTF Audio & Opt-In Physics Debug
   const vfx = new VFXManager(gfx.scene, arena.brazierPositions);
   const audio = new SpatialSoundEngine();
   void audio.preloadAudio();
   const otsCam = new OTSCameraRig();
+  const physicsDebug = new PhysicsDebugOverlay(gfx.scene);
 
   // Combat feedback state
   let hitConfirmType: HudSnapshot['hitConfirmType'] = 'none';
@@ -64,6 +93,7 @@ async function bootAethergard(): Promise<void> {
   let hitstopTimer = 0;
   let matchMode: MatchMode = 'skirmish';
   let inspectMode = false;
+  let playerHeelStrikeCount = 0;
 
   const combat = new CombatSystem(gfx.scene, physics, materials, vfx, audio, {
     onPlayerShake: (amt) => otsCam.addShake(amt),
@@ -191,6 +221,9 @@ async function bootAethergard(): Promise<void> {
     onToggleMode: toggleMode,
     onToggleInspect: toggleInspect,
     onToggleZeroCooldown: toggleZeroCooldown,
+    onTogglePhysicsDebug: () => {
+      physicsDebug.toggle();
+    },
     onResetDummies: () => {
       if (matchMode === 'sandbox') combat.spawnSandboxDummies();
     },
@@ -213,7 +246,7 @@ async function bootAethergard(): Promise<void> {
     }
   );
 
-  // Expose Automated Stage 7 Visual Critic & Debug Camera Hooks
+  // Expose Automated Stage 7 Visual Critic, Physics/IK Telemetry & Debug Camera Hooks
   window.__AAA_DEBUG_CAMERA__ = {
     camera: gfx.camera,
     setPose: (pos, lookAt, name) => {
@@ -250,6 +283,98 @@ async function bootAethergard(): Promise<void> {
     swapHero: (heroId) => combat.swapChampionHero(player, heroId),
     setMode: (mode) => setMatchMode(mode),
     triggerShowcaseCast: (slot) => triggerShowcaseSpell(slot),
+    setPhysicsDebug: (enabled) => physicsDebug.setEnabled(enabled),
+    teleportPlayer: (x, y, z, yaw) => {
+      const groundY = Number.isFinite(y) ? y : physics.sampleGroundHeight(x, z, 8);
+      physics.teleportAgent(player.body, new THREE.Vector3(x, groundY, z));
+      player.rig.rootGroup.position.copy(player.body.position);
+      if (yaw !== undefined) {
+        input.state.yaw = yaw;
+        player.yaw = yaw;
+        player.resolvedRootYaw = yaw;
+        player.rig.rootGroup.rotation.y = yaw;
+        player.anim.syncYawImmediate(yaw);
+      }
+      player.footIK.resetLocks();
+      player.springs.resetClothToRig(player.rig);
+    },
+    setPlayerYaw: (yaw) => {
+      input.state.yaw = yaw;
+      player.yaw = yaw;
+    },
+    setSyntheticKey: (code, down) => {
+      input.setSyntheticKey(code, down);
+    },
+    triggerTestElimination: (targetId = 'enemy_templar', pos) => {
+      const victim = combat.champions.find((c) => c.id === targetId) ?? combat.champions[2];
+      if (!victim) return;
+      if (pos) {
+        const py = Number.isFinite(pos[1]) ? pos[1] : physics.sampleGroundHeight(pos[0], pos[2], 8);
+        physics.teleportAgent(victim.body, new THREE.Vector3(pos[0], py, pos[2]));
+        victim.rig.rootGroup.position.copy(victim.body.position);
+        victim.rig.rootGroup.updateMatrixWorld(true);
+      }
+      combat.triggerDeterministicElimination(player, victim, new THREE.Vector3(-7.5, 4.8, 6.2), simTime, false);
+    },
+    respawnAll: () => {
+      combat.resetMatch();
+    },
+    triggerTestUrnBlast: (urnIndex = 0) => {
+      const u = combat.dynamicProps.urns[urnIndex] ?? combat.dynamicProps.urns[0];
+      const origin = u.pos.clone().add(new THREE.Vector3(0.15, 0.45, 0.15));
+      vfx.spawnSpellImpactExplosion(origin, 'pyroclasm');
+      physics.applyRadialBlastImpulse(origin, 7.0, 10.0, 0.65, false);
+      combat.dynamicProps.spawnImpactDebris(origin, new THREE.Vector3(0, 1, 0), 12, 3.0, 7.2);
+      combat.dynamicProps.checkAndShatterUrnsInRadius(origin, 2.5, new THREE.Vector3(0, 1, 0), 7.8, simTime);
+      return [origin.x, origin.y, origin.z];
+    },
+    triggerTestVortexAt: (x, y, z) => {
+      const groundY = physics.sampleGroundHeight(x, z, y + 4);
+      const zonePos = new THREE.Vector3(x, groundY, z);
+      combat.zones.push({
+        id: Math.floor(Math.random() * 99999) + 1000,
+        ownerId: player.id,
+        team: player.team,
+        kind: 'singularity',
+        pos: zonePos,
+        radius: 5.2,
+        age: 0,
+        maxAge: 3.6,
+        tickTimer: 0.2,
+      });
+      vfx.spawnRunicSigil(zonePos, 5.2, 3.6, 0xa855f7, 0x38bdf8, true);
+    },
+    stepSimulationTicks: (ticks) => {
+      const count = Math.max(1, Math.min(360, Math.round(ticks)));
+      for (let i = 0; i < count; i++) {
+        stepSimulation(FIXED_DT);
+        combat.dynamicProps.stepAndSync(FIXED_DT, simTime);
+        combat.ragdolls.syncAll(FIXED_DT, simTime);
+        for (const champ of combat.champions) {
+          updateCharacterVisuals(champ, 1.0, FIXED_DT);
+        }
+        vfx.update(FIXED_DT, simTime);
+      }
+      physicsDebug.update(combat.champions, physics);
+    },
+    getPhysicsTelemetry: () => ({
+      rapierWasmActive: physics.world !== null,
+      dynamicBodyCount: physics.getDynamicBodyCount(),
+      playerPos: [player.body.position.x, player.body.position.y, player.body.position.z],
+      playerAimYaw: player.yaw,
+      playerRootYaw: player.resolvedRootYaw,
+      playerAimYawDelta: player.aimYawDelta,
+      playerTurningInPlace: player.isTurningInPlace,
+      leftFootY: player.footIK.lastResult.leftFootWorld.y,
+      rightFootY: player.footIK.lastResult.rightFootWorld.y,
+      leftFootLocked: player.footIK.lastResult.leftLocked,
+      rightFootLocked: player.footIK.lastResult.rightLocked,
+      pelvisDrop: player.footIK.lastResult.pelvisDrop,
+      minClothClearance: player.springs.minCapsuleClearance,
+      heelStrikesCount: playerHeelStrikeCount,
+      ragdoll: combat.ragdolls.getTelemetry(),
+      props: combat.dynamicProps.getStats(),
+    }),
   };
 
   window.addEventListener('resize', () => gfx.resize());
@@ -413,75 +538,121 @@ async function bootAethergard(): Promise<void> {
       combat.dummies.map((d) => ({ pos: d.pos, radius: 0.48, height: 1.92 }))
     );
 
-    // 4. Step Rapier3D World & Combat Resolution
-    physics.stepWorld();
+    // 4. Step Rapier3D World (Dynamic Ragdolls, Debris, Force Fields) & Combat Resolution
+    physics.stepWorld(dt);
     combat.stepFixed(dt, simTime, aimPointsMap, gfx.camera.position, matchMode === 'sandbox');
   }
 
   function updateCharacterVisuals(champ: ChampionEntity, alpha: number, frameDt: number): void {
+    // Eliminated champion with active 11-body Rapier3D ragdoll: ragdolls.syncAll() owns body bones,
+    // while Verlet cloth continues draping physically over stone stairs & reacting to blasts/vortices!
+    if (!champ.alive && combat.ragdolls.isActive(champ.id)) {
+      champ.springs.update(champ.rig, frameDt, simTime, 0, 0, 0, 0, {
+        heroId: champ.heroId,
+        isDead: true,
+        physics,
+        worldVx: 0,
+        worldVz: 0,
+      });
+      champ.weaponTrail.decay();
+      return;
+    }
+
     // Interpolated render position (zero 60Hz jitter on 120/144Hz monitors!)
     tmpInterpPos.lerpVectors(champ.body.prevPosition, champ.body.position, alpha);
     champ.rig.rootGroup.position.copy(tmpInterpPos);
-    champ.rig.rootGroup.rotation.y = champ.yaw;
-
-    // Convert world velocity into character-local frame (+Z forward, +X left)
-    const sinY = Math.sin(champ.yaw);
-    const cosY = Math.cos(champ.yaw);
-    const vxWorld = champ.body.velocity.x;
-    const vzWorld = champ.body.velocity.z;
-    const localVz = vxWorld * sinY + vzWorld * cosY;
-    const localVx = vxWorld * cosY - vzWorld * sinY;
-    const yawRate = (champ.yaw - champ.prevYaw) / Math.max(frameDt, 0.008);
 
     const activeDur = champ.activeAbility
       ? champ.config.abilities[champ.activeAbility].castDuration
       : 1;
     const abilityProgress = champ.activeAbility ? champ.abilityElapsed / Math.max(0.01, activeDur) : 0;
 
-    // Layer 1: Biomechanical Locomotion + 10-Ability Choreography
+    // Layer 1: Quaternion Inertialized 8-Way Locomotion, Turn-in-Place, Lean/Banking & 10-Ability Choreography
     const animOut = champ.anim.update(champ.rig, {
       dt: frameDt,
       timeSec: simTime,
       heroId: champ.heroId,
-      localVx,
-      localVy: champ.body.velocity.y,
-      localVz,
+      massKg: champ.config.massKg,
+      worldVx: champ.body.velocity.x,
+      worldVy: champ.body.velocity.y,
+      worldVz: champ.body.velocity.z,
+      worldAx: champ.body.acceleration.x,
+      worldAz: champ.body.acceleration.z,
       maxSpeed: champ.config.moveSpeed,
       grounded: champ.body.grounded,
+      aimYaw: champ.yaw,
       aimPitch: champ.aimPitch,
+      aimWorldPoint: aimPointsMap.get(champ.id),
+      heroWorldPos: tmpInterpPos,
       activeAbility: champ.activeAbility,
       abilityProgress,
       comboIndex: champ.comboIndex,
       shieldActive: champ.shieldActive,
+      isDashing: champ.dashTimer > 0,
       isDead: !champ.alive,
       landImpact: champ.body.landImpact,
     });
 
-    // Layer 2: Analytical 2-Bone Foot Placement IK on Citadel Stairs & Dais Steps
+    champ.resolvedRootYaw = animOut.resolvedRootYaw;
+    champ.aimYawDelta = animOut.aimYawDelta;
+    champ.isTurningInPlace = animOut.isTurningInPlace;
+    champ.rig.rootGroup.rotation.y = animOut.resolvedRootYaw;
+
+    // Layer 2: True 3D Two-Bone Pole-Vector Foot IK with Anti-Skate Foot-Locking & Exact Heel-Strike Events!
     if (champ.alive) {
-      champ.footIK.solve(
+      const ikRes = champ.footIK.solve(
         champ.rig,
         arena.collisionMesh,
         champ.body.grounded,
         animOut.leftFootStance,
         animOut.rightFootStance,
-        frameDt
+        frameDt,
+        {
+          timeSec: simTime,
+          moveSpeedNorm: animOut.moveSpeedNorm,
+          isTurningInPlace: animOut.isTurningInPlace,
+          isDashing: champ.dashTimer > 0,
+        }
       );
+      if (ikRes.leftHeelStrike) {
+        if (champ.isPlayer) playerHeelStrikeCount++;
+        combat.emitHeelStrikeFoley(champ, ikRes.leftFootWorld, gfx.camera.position);
+      }
+      if (ikRes.rightHeelStrike) {
+        if (champ.isPlayer) playerHeelStrikeCount++;
+        combat.emitHeelStrikeFoley(champ, ikRes.rightFootWorld, gfx.camera.position);
+      }
     }
 
-    // Layer 3: Critically Damped Cloth/Cape Springs, Hit-Flinch & Ragdoll Collapse
-    champ.springs.update(
+    // Project world velocity into resolved lower-body frame (+Z fwd, +X left) for secondary gear & cloth inertia
+    const sinR = Math.sin(animOut.resolvedRootYaw);
+    const cosR = Math.cos(animOut.resolvedRootYaw);
+    const vxWorld = champ.body.velocity.x;
+    const vzWorld = champ.body.velocity.z;
+    const localVz = vxWorld * sinR + vzWorld * cosR;
+    const localVx = vxWorld * cosR - vzWorld * sinR;
+    const yawRate = (champ.yaw - champ.prevYaw) / Math.max(frameDt, 0.008);
+
+    // Layer 3: World-Space Verlet/PBD Cloth with 4 Live Body Capsules, Force Fields & Secondary Gear Sway
+    const gearSway = champ.springs.update(
       champ.rig,
       frameDt,
       simTime,
       localVx,
       champ.body.velocity.y,
       localVz,
-      yawRate
+      yawRate,
+      {
+        heroId: champ.heroId,
+        isDead: !champ.alive,
+        physics,
+        worldVx: vxWorld,
+        worldVz: vzWorld,
+      }
     );
 
-    // Layer 4: Arcane Staff Crystal / Halo / Shield Gem Living Accents
-    champ.rig.updateAccents(simTime, animOut.isCasting, champ.shieldActive);
+    // Layer 4: Physics-Lagged Arcane Crystals / Astrolabe Halo / Feathered Pauldron Wings
+    champ.rig.updateAccents(simTime, animOut.isCasting, champ.shieldActive, gearSway);
 
     // Layer 5: Velocity-Gated Weapon Blade / Staff Ribbon Trail
     champ.rig.rootGroup.updateMatrixWorld(true);
@@ -518,10 +689,17 @@ async function bootAethergard(): Promise<void> {
 
     const alpha = Math.min(1, accumulator / FIXED_DT);
 
-    // Update character skeletons, Foot IK, spring capes, and weapon ribbons
+    // Sync Rapier3D dynamic debris, shatterable amphora shards & 11-body articulated ragdolls!
+    combat.dynamicProps.stepAndSync(rawDt, simTime);
+    combat.ragdolls.syncAll(rawDt, simTime);
+
+    // Update character skeletons, 3D Foot IK, Verlet capes, and weapon ribbons
     for (const champ of combat.champions) {
       updateCharacterVisuals(champ, alpha, rawDt);
     }
+
+    // Update opt-in P-key Physics & IK Debug Visualizer (0 draw calls when disabled)
+    physicsDebug.update(combat.champions, physics);
 
     // Update OTS / Inspect / Debug Camera with grounded stride bob & subtle strafe banking
     const playerRenderPos = new THREE.Vector3().lerpVectors(

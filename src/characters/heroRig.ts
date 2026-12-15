@@ -82,6 +82,8 @@ export interface HeroVisualRig {
   lowerLegLen: number;
   handRAttach: THREE.Object3D;
   handLAttach: THREE.Object3D;
+  weaponMeshGroup: THREE.Group;
+  offhandMeshGroup?: THREE.Group;
   weaponGripPoint: THREE.Object3D;
   weaponTipPoint: THREE.Object3D;
   castOriginPoint: THREE.Object3D;
@@ -91,8 +93,15 @@ export interface HeroVisualRig {
     backHalo?: THREE.Object3D;
     castSigil?: THREE.Object3D;
     shieldGlow?: THREE.Object3D;
+    wingL?: THREE.Object3D;
+    wingR?: THREE.Object3D;
   };
-  updateAccents: (timeSec: number, isCasting: boolean, shieldActive: boolean) => void;
+  updateAccents: (
+    timeSec: number,
+    isCasting: boolean,
+    shieldActive: boolean,
+    physicsSway?: { pitch: number; roll: number; bounce: number }
+  ) => void;
 }
 
 interface ModelCache {
@@ -377,14 +386,24 @@ function buildSunforgedTemplar(team: TeamId): HeroVisualRig {
     lowerLegLen: Math.abs(bones[BONE.FOOT_L].position.y),
     handRAttach,
     handLAttach,
+    weaponMeshGroup: swordGroup,
+    offhandMeshGroup: shieldGroup,
     weaponGripPoint,
     weaponTipPoint,
     castOriginPoint,
-    ambientAccents: {},
-    updateAccents: (timeSec, _isCasting, shieldActive) => {
+    ambientAccents: {
+      wingL,
+      wingR,
+    },
+    updateAccents: (timeSec, _isCasting, shieldActive, physicsSway) => {
+      const swayP = physicsSway?.pitch ?? 0;
+      const swayR = physicsSway?.roll ?? 0;
+      const swayB = physicsSway?.bounce ?? 0;
       const breathe = Math.sin(timeSec * 2.2) * 0.025;
-      wingL.rotation.z = -0.06 + breathe;
-      wingR.rotation.z = 0.06 - breathe;
+      wingL.rotation.x = 0.08 + swayP * 0.32;
+      wingL.rotation.z = -0.06 + breathe - swayB * 0.45 + swayR * 0.25;
+      wingR.rotation.x = 0.08 + swayP * 0.32;
+      wingR.rotation.z = 0.06 - breathe + swayB * 0.45 + swayR * 0.25;
       shieldGroup.scale.setScalar(shieldActive ? 1.05 : 0.96);
     },
   };
@@ -478,6 +497,7 @@ function buildAetherweaver(team: TeamId): HeroVisualRig {
     lowerLegLen: Math.abs(bones[BONE.FOOT_L].position.y),
     handRAttach,
     handLAttach,
+    weaponMeshGroup: staffGroup,
     weaponGripPoint,
     weaponTipPoint,
     castOriginPoint,
@@ -487,19 +507,39 @@ function buildAetherweaver(team: TeamId): HeroVisualRig {
       backHalo,
       castSigil,
     },
-    updateAccents: (timeSec, isCasting) => {
+    updateAccents: (timeSec, isCasting, _shieldActive, physicsSway) => {
+      const swayP = physicsSway?.pitch ?? 0;
+      const swayR = physicsSway?.roll ?? 0;
+      const swayB = physicsSway?.bounce ?? 0;
       const swayMult = isCasting ? 2.4 : 1.0;
-      // Keep faceted cyan-violet crystal faces angled crisply forward/diagonal rather than spinning edge-on!
-      floatingCrystalL.rotation.y = 0.32 + Math.sin(timeSec * 1.45 * swayMult) * 0.36;
-      floatingCrystalL.rotation.z = -0.10;
-      floatingCrystalL.position.y = 0.21 + Math.sin(timeSec * 3.1) * 0.024;
+      const castFlare = isCasting ? 0.055 : 0;
 
-      floatingCrystalR.rotation.y = -0.32 - Math.sin(timeSec * 1.45 * swayMult) * 0.36;
-      floatingCrystalR.rotation.z = 0.10;
-      floatingCrystalR.position.y = 0.21 + Math.cos(timeSec * 3.1) * 0.024;
+      // Physics-lagged hovering orbital inertia (trails smoothly behind sprints, turns & Phase Blink!)
+      floatingCrystalL.rotation.y = 0.32 + Math.sin(timeSec * 1.45 * swayMult) * 0.36 - swayR * 0.55;
+      floatingCrystalL.rotation.x = swayP * 0.42;
+      floatingCrystalL.rotation.z = -0.10 + swayR * 0.35;
+      floatingCrystalL.position.set(
+        0.21 + castFlare + swayR * 0.045,
+        0.21 + Math.sin(timeSec * 3.1) * 0.024 - swayB * 0.065,
+        0.01 - swayP * 0.085
+      );
 
-      backHalo.rotation.z = Math.sin(timeSec * 1.05) * 0.14;
-      backHalo.position.y = 0.24 + Math.sin(timeSec * 2.1) * 0.022;
+      floatingCrystalR.rotation.y = -0.32 - Math.sin(timeSec * 1.45 * swayMult) * 0.36 - swayR * 0.55;
+      floatingCrystalR.rotation.x = swayP * 0.42;
+      floatingCrystalR.rotation.z = 0.10 + swayR * 0.35;
+      floatingCrystalR.position.set(
+        -0.21 - castFlare + swayR * 0.045,
+        0.21 + Math.cos(timeSec * 3.1) * 0.024 - swayB * 0.065,
+        0.01 - swayP * 0.085
+      );
+
+      backHalo.rotation.x = swayP * 0.32;
+      backHalo.rotation.z = Math.sin(timeSec * 1.05) * 0.14 - swayR * 0.38;
+      backHalo.position.set(
+        swayR * 0.04,
+        0.24 + Math.sin(timeSec * 2.1) * 0.022 - swayB * 0.05,
+        -0.24 - swayP * 0.075
+      );
 
       const s = isCasting ? 1.42 + Math.sin(timeSec * 18) * 0.2 : 0.72 + Math.sin(timeSec * 3.4) * 0.08;
       castSigil.scale.setScalar(s);

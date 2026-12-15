@@ -101,7 +101,7 @@ async function captureSuite({ url, outDir }) {
       }, setupFn.toString());
 
       const outFile = path.join(resolvedOut, `${shotName}.png`);
-      await page.screenshot({ path: outFile, type: 'png', timeout: 60000 });
+      await page.screenshot({ path: outFile, type: 'png', animations: 'disabled', timeout: 60000 });
       captures.push({ angle: shotName, file: outFile, ...stats });
       console.log(
         `[AAA Visual Critic] Captured ${outFile} | meanLuma=${stats.meanLuma} | stdLuma=${stats.stdLuma} | sanityPass=${stats.sanityPass}`
@@ -161,6 +161,46 @@ async function captureSuite({ url, outDir }) {
     await grabShot('env_cloister_closeup', () => {
       window.__AAA_DEBUG_CAMERA__.setPose([1.6, 2.5, -10.8], [6.4, 2.4, -17.2], 'env_close');
     });
+
+    // 9. v4.0 3D Pole-Vector Staircase Foot IK Showcase (Unequal boots locked onto individual stone steps!)
+    await grabShot('v4_stair_foot_ik', () => {
+      window.__AAA_DEBUG_CAMERA__.setMode('sandbox');
+      window.__AAA_DEBUG_CAMERA__.swapHero('templar');
+      window.__AAA_DEBUG_CAMERA__.setPhysicsDebug(false);
+      window.__AAA_DEBUG_CAMERA__.teleportPlayer(17.85, NaN, 10.6, Math.PI * 0.5);
+      window.__AAA_DEBUG_CAMERA__.stepSimulationTicks(30);
+      window.__AAA_DEBUG_CAMERA__.setPose([15.1, 2.35, 11.45], [17.85, 2.15, 10.6], 'stair_ik');
+    });
+
+    // 10. v4.0 Mid-Cleave Quaternion Spine Torque + Flowing Verlet Crimson Cape + Weapon Trail!
+    await grabShot('v4_cleave_cape_whip', () => {
+      window.__AAA_DEBUG_CAMERA__.teleportPlayer(0, NaN, 9.2, Math.PI + 0.55);
+      window.__AAA_DEBUG_CAMERA__.stepSimulationTicks(10);
+      window.__AAA_DEBUG_CAMERA__.triggerShowcaseCast('lmb');
+      window.__AAA_DEBUG_CAMERA__.stepSimulationTicks(15); // exact t = 0.25s peak slash!
+      window.__AAA_DEBUG_CAMERA__.setPose([-2.4, 1.55, 11.4], [0, 1.15, 9.2], 'cleave_cape');
+    });
+
+    // 11. v4.0 True 11-Body Rapier3D Ragdoll + Dropped Dawnbreaker & Shield + Shattered Urn & Rubble!
+    await grabShot('v4_ragdoll_debris', () => {
+      window.__AAA_DEBUG_CAMERA__.respawnAll();
+      window.__AAA_DEBUG_CAMERA__.setMode('sandbox');
+      window.__AAA_DEBUG_CAMERA__.teleportPlayer(0, NaN, 12.6, Math.PI);
+      const bp = window.__AAA_DEBUG_CAMERA__.triggerTestUrnBlast(0);
+      window.__AAA_DEBUG_CAMERA__.triggerTestElimination('enemy_templar', [bp[0] + 1.1, NaN, bp[2] + 0.6]);
+      window.__AAA_DEBUG_CAMERA__.stepSimulationTicks(46);
+      window.__AAA_DEBUG_CAMERA__.setPose([bp[0] + 3.6, bp[1] + 2.4, bp[2] + 4.1], [bp[0] + 0.3, bp[1] + 0.35, bp[2] + 0.3], 'ragdoll_debris');
+    });
+
+    // 12. v4.0 Live Physics & IK Debug Visualizer Overlay (Hotkey P: Foot IK locks, Verlet cloth, Body Capsules!)
+    await grabShot('v4_physics_debug_ik', () => {
+      window.__AAA_DEBUG_CAMERA__.setPhysicsDebug(true);
+      window.__AAA_DEBUG_CAMERA__.swapHero('templar');
+      window.__AAA_DEBUG_CAMERA__.teleportPlayer(17.85, NaN, 10.6, Math.PI * 0.5);
+      window.__AAA_DEBUG_CAMERA__.stepSimulationTicks(28);
+      window.__AAA_DEBUG_CAMERA__.setPose([15.0, 2.45, 11.6], [17.85, 2.25, 10.6], 'debug_ik');
+    });
+    await page.evaluate(() => window.__AAA_DEBUG_CAMERA__.setPhysicsDebug(false));
 
     const allSanityPassed = captures.every((c) => c.sanityPass) && consoleErrors.length === 0;
     const manifest = {

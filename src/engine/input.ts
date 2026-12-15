@@ -5,6 +5,7 @@ export interface InputCallbacks {
   onToggleMode?: () => void;
   onToggleInspect?: () => void;
   onToggleZeroCooldown?: () => void;
+  onTogglePhysicsDebug?: () => void;
   onResetDummies?: () => void;
   onAudioUnlock?: () => void;
   onPointerLockChange?: (locked: boolean) => void;
@@ -127,6 +128,11 @@ export class InputManager {
     this.state.e = false;
   }
 
+  public setSyntheticKey(code: string, down: boolean): void {
+    if (down) this.keys.add(code);
+    else this.keys.delete(code);
+  }
+
   private bindEvents(): void {
     window.addEventListener('keydown', (ev) => {
       this.callbacks.onAudioUnlock?.();
@@ -138,7 +144,7 @@ export class InputManager {
         this.syncAimActiveState();
         return;
       }
-      if (ev.repeat && (ev.code === 'Space' || ev.code === 'KeyQ' || ev.code === 'KeyF' || ev.code === 'KeyE')) {
+      if (ev.repeat && (ev.code === 'Space' || ev.code === 'KeyQ' || ev.code === 'KeyF' || ev.code === 'KeyE' || ev.code === 'KeyP')) {
         return;
       }
       this.keys.add(ev.code);
@@ -170,6 +176,9 @@ export class InputManager {
           break;
         case 'KeyC':
           this.callbacks.onToggleZeroCooldown?.();
+          break;
+        case 'KeyP':
+          this.callbacks.onTogglePhysicsDebug?.();
           break;
         case 'KeyT':
           this.callbacks.onResetDummies?.();

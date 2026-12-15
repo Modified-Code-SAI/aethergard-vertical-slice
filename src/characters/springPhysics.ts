@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { PhysicsWorld } from '../physics/physicsWorld';
+import { HeroId } from '../types/game';
 import { BONE, HeroVisualRig } from './heroRig';
 
 interface Spring1D {
@@ -6,10 +8,18 @@ interface Spring1D {
   v: number;
 }
 
-/**
- * Critically damped second-order spring integrator:
- *   x'' + 2 * zeta * omega * x' + omega^2 * (x - target) = 0
- */
+export interface BodyCollisionCapsule {
+  a: THREE.Vector3;
+  b: THREE.Vector3;
+  radius: number;
+}
+
+export interface SecondaryGearSway {
+  pitch: number;
+  roll: number;
+  bounce: number;
+}
+
 function stepSpring(s: Spring1D, target: number, omega: number, zeta: number, dt: number): number {
   const acc = -omega * omega * (s.x - target) - 2 * zeta * omega * s.v;
   s.v += acc * dt;
@@ -17,78 +27,104 @@ function stepSpring(s: Spring1D, target: number, omega: number, zeta: number, dt
   return s.x;
 }
 
-function clamp01(v: number): number {
-  return Math.max(0, Math.min(1, v));
-}
-
-function easeOutBounceCollapse(t: number): number {
-  const u = clamp01(t);
-  if (u < 0.72) {
-    const k = u / 0.72;
-    return k * k;
-  }
-  const b = (u - 0.72) / 0.28;
-  return 1.0 - Math.sin(b * Math.PI) * 0.065 * (1.0 - b * 0.5);
-}
+const DOWN_Y = new THREE.Vector3(0, -1, 0);
+const CAPE_BONES = [BONE.CAPE_1, BONE.CAPE_2, BONE.CAPE_3, BONE.CAPE_4] as const;
 
 /**
- * Drives physically grounded secondary motion for capes, split battlemage robes,
- * directional combat hit-flinch spine impulses, and articulated multi-joint ragdoll collapse!
+ * World-Space Position-Based Dynamics (PBD / Verlet) Cloth & Secondary Gear Physics Solver (v4.0):
+ * - 5-node world-space Verlet chain for hero capes (P0 pinned to SPINE_3 clasp -> P1..P4 simulated)
+ * - 4-iteration Gauss-Seidel distance constraints (zero stretch even on Valiant Charge / Phase Blink!)
+ * - 4 live anatomical body-capsule self-collision constraints (torso, pelvis, thigh_l, thigh_r) -> ZERO clipping!
+ * - Flagstone/stair floor collision so capes drape over steps cleanly while crouching or ragdolling!
+ * - Full external force-field coupling (Citadel breeze + radial spell blasts + Aether Singularity vortex!)
+ * - Damped secondary gear inertia (Templar feathered wings + Aetherweaver hovering crystals & astrolabe halo!)
+ * - Critically damped directional hit-flinch additive spine impulses!
  */
 export class SecondarySpringPhysics {
-  private readonly capePitch: Spring1D[] = [
-    { x: 0.08, v: 0 },
-    { x: 0.04, v: 0 },
-    { x: 0.02, v: 0 },
-    { x: 0.01, v: 0 },
-  ];
-  private readonly capeRoll: Spring1D[] = [
-    { x: 0, v: 0 },
-    { x: 0, v: 0 },
-    { x: 0, v: 0 },
-    { x: 0, v: 0 },
-  ];
+  // 5 world-space Verlet cloth nodes (P0 = clasp anchor, P1..P4 = 4 articulated cape links)
+  public readonly clothNodes: THREE.Vector3[] = [];
+  private readonly prevNodes: THREE.Vector3[] = [];
+  private readonly segLengths: number[] = [0.28, 0.28, 0.28, 0.26];
+  private clothInitialized = false;
 
+  // Live body collision capsules (exposed for PhysicsDebugOverlay & automated anti-clip verification!)
+  public readonly bodyCapsules: BodyCollisionCapsule[] = [
+    { a: new THREE.Vector3(), b: new THREE.Vector3(), radius: 0.22 }, // Torso
+    { a: new THREE.Vector3(), b: new THREE.Vector3(), radius: 0.21 }, // Pelvis
+    { a: new THREE.Vector3(), b: new THREE.Vector3(), radius: 0.14 }, // Left Thigh
+    { a: new THREE.Vector3(), b: new THREE.Vector3(), radius: 0.14 }, // Right Thigh
+  ];
+  public minCapsuleClearance = 1.0;
+
+  // Critically damped directional hit-flinch spine springs
   private readonly flinchPitch: Spring1D = { x: 0, v: 0 };
   private readonly flinchRoll: Spring1D = { x: 0, v: 0 };
+  private readonly flinchQuat = new THREE.Quaternion();
+  private readonly flinchEuler = new THREE.Euler(0, 0, 0, 'YXZ');
 
-  // Articulated multi-joint ragdoll state on lethal impulse handoff
-  private ragdollActive = false;
-  private ragdollTime = 0;
-  private readonly ragdollDir = new THREE.Vector3(0, 0, -1);
-  private ragdollSpin = 0;
-  private ragdollSideBias = 1;
+  // Physics-driven secondary gear sway springs (wings, floating crystals, astrolabe halo)
+  private readonly gearPitch: Spring1D = { x: 0, v: 0 };
+  private readonly gearRoll: Spring1D = { x: 0, v: 0 };
+  private readonly gearBounce: Spring1D = { x: 0, v: 0 };
+  public readonly gearSway: SecondaryGearSway = { pitch: 0, roll: 0, bounce: 0 };
+
+  // Scratch vectors (zero per-frame heap allocation)
+  private readonly tmpAnchor = new THREE.Vector3();
+  private readonly tmpBackDir = new THREE.Vector3();
+  private readonly tmpHeroFwd = new THREE.Vector3();
+  private readonly tmpFieldAccel = new THREE.Vector3();
+  private readonly tmpAccel = new THREE.Vector3();
+  private readonly tmpDiff = new THREE.Vector3();
+  private readonly tmpClosest = new THREE.Vector3();
+  private readonly tmpAB = new THREE.Vector3();
+  private readonly tmpAP = new THREE.Vector3();
+  private readonly tmpLocalDir = new THREE.Vector3();
+  private readonly tmpParentQuat = new THREE.Quaternion();
+  private readonly tmpBoneQuat = new THREE.Quaternion();
+
+  constructor() {
+    for (let i = 0; i < 5; i++) {
+      this.clothNodes.push(new THREE.Vector3());
+      this.prevNodes.push(new THREE.Vector3());
+    }
+  }
 
   public triggerHitFlinch(localDirX: number, localDirZ: number, intensity = 1.0): void {
-    // Impulse snaps upper torso opposite hit impact direction
-    this.flinchPitch.v += -localDirZ * 6.5 * intensity;
-    this.flinchRoll.v += localDirX * 5.2 * intensity;
+    this.flinchPitch.v += -localDirZ * 6.8 * intensity;
+    this.flinchRoll.v += localDirX * 5.4 * intensity;
   }
 
-  public startRagdoll(localImpulseX: number, localImpulseZ: number): void {
-    this.ragdollActive = true;
-    this.ragdollTime = 0;
-    this.ragdollDir.set(localImpulseX, 0, localImpulseZ);
-    if (this.ragdollDir.lengthSq() < 0.001) {
-      this.ragdollDir.set(0.22, 0, -1);
-    }
-    this.ragdollDir.normalize();
-    this.ragdollSideBias = localImpulseX >= 0 ? 1 : -1;
-    this.ragdollSpin = this.ragdollSideBias * (0.35 + Math.abs(this.ragdollDir.x) * 0.42);
-  }
+  /**
+   * Cleanly re-initializes Verlet cloth nodes directly behind the shoulder clasp
+   * (called on respawn, hero swap, or 11m Phase Blink teleports so cloth never stretches across the map!).
+   */
+  public resetClothToRig(rig: HeroVisualRig): void {
+    rig.rootGroup.updateMatrixWorld(true);
+    const bones = rig.bones;
 
-  public resetRagdoll(rig: HeroVisualRig): void {
-    this.ragdollActive = false;
-    this.ragdollTime = 0;
-    rig.bones[BONE.ROOT].rotation.set(0, 0, 0);
-    rig.bones[BONE.ROOT].position.set(0, 0, 0);
-    if (rig.restPositions[BONE.PELVIS]) {
-      rig.bones[BONE.PELVIS].position.copy(rig.restPositions[BONE.PELVIS]);
+    // Measure actual segment lengths from bind-pose cape bones
+    for (let i = 0; i < 3; i++) {
+      const len = bones[CAPE_BONES[i + 1]].position.length();
+      this.segLengths[i] = len > 0.08 ? len : 0.28;
     }
-    rig.bones[BONE.PELVIS].rotation.set(0, 0, 0);
-    for (let i = 2; i < rig.bones.length; i++) {
-      rig.bones[i].rotation.set(0, 0, 0);
+    this.segLengths[3] = this.segLengths[2];
+
+    bones[BONE.CAPE_1].getWorldPosition(this.tmpAnchor);
+    this.tmpHeroFwd.set(0, 0, 1).applyQuaternion(rig.rootGroup.quaternion).normalize();
+    this.tmpBackDir.copy(this.tmpHeroFwd).multiplyScalar(-1);
+
+    this.clothNodes[0].copy(this.tmpAnchor);
+    this.prevNodes[0].copy(this.tmpAnchor);
+    let cumDown = 0;
+    for (let i = 1; i <= 4; i++) {
+      cumDown += this.segLengths[i - 1];
+      this.clothNodes[i]
+        .copy(this.tmpAnchor)
+        .addScaledVector(DOWN_Y, cumDown * 0.96)
+        .addScaledVector(this.tmpBackDir, 0.08 + i * 0.05);
+      this.prevNodes[i].copy(this.clothNodes[i]);
     }
+    this.clothInitialized = true;
   }
 
   public update(
@@ -98,132 +134,264 @@ export class SecondarySpringPhysics {
     localVx: number,
     localVy: number,
     localVz: number,
-    yawRate: number
-  ): void {
-    const safeDt = Math.min(dt, 0.033);
+    yawRate: number,
+    opts?: {
+      heroId?: HeroId;
+      isDead?: boolean;
+      physics?: PhysicsWorld;
+      worldVx?: number;
+      worldVz?: number;
+    }
+  ): SecondaryGearSway {
+    const safeDt = Math.min(Math.max(dt, 0.001), 0.033);
     const bones = rig.bones;
+    const isDead = opts?.isDead ?? false;
+    const isTemplar = (opts?.heroId ?? 'templar') === 'templar';
+    const physics = opts?.physics;
 
-    // 1. Articulated Multi-Joint Ragdoll Collapse (staggered knees -> pelvis -> spine -> head -> limbs -> cape drape)
-    if (this.ragdollActive) {
-      this.ragdollTime += safeDt;
-      const fallSign = this.ragdollDir.z <= 0 ? -1 : 1; // -1 falls backward onto back, +1 collapses forward
-      const s = this.ragdollSideBias;
+    // =========================================================================
+    // 1. CRITICALLY DAMPED HIT-FLINCH SPINE IMPULSE (LIVE HEROES ONLY)
+    // =========================================================================
+    if (!isDead) {
+      const fPitch = THREE.MathUtils.clamp(stepSpring(this.flinchPitch, 0, 18, 0.62, safeDt), -0.40, 0.40);
+      const fRoll = THREE.MathUtils.clamp(stepSpring(this.flinchRoll, 0, 16, 0.65, safeDt), -0.34, 0.34);
+      if (Math.abs(fPitch) > 1e-4 || Math.abs(fRoll) > 1e-4) {
+        this.flinchEuler.set(fPitch * 0.55, 0, fRoll * 0.55, 'YXZ');
+        this.flinchQuat.setFromEuler(this.flinchEuler);
+        bones[BONE.SPINE_2].quaternion.multiply(this.flinchQuat).normalize();
 
-      // Phase-staggered collapse curves for realistic biomechanical follow-through
-      const tKnee = easeOutBounceCollapse(this.ragdollTime / 0.34);
-      const tPelvis = easeOutBounceCollapse((this.ragdollTime - 0.04) / 0.56);
-      const tSpine = easeOutBounceCollapse((this.ragdollTime - 0.11) / 0.58);
-      const tHead = easeOutBounceCollapse((this.ragdollTime - 0.18) / 0.56);
-      const tLimbs = easeOutBounceCollapse((this.ragdollTime - 0.14) / 0.62);
+        this.flinchEuler.set(fPitch * 0.45, 0, fRoll * 0.45, 'YXZ');
+        this.flinchQuat.setFromEuler(this.flinchEuler);
+        bones[BONE.SPINE_3].quaternion.multiply(this.flinchQuat).normalize();
+      }
+    }
 
-      // Keep root anchored to flagstones while dropping pelvis cleanly to ground height (~0.21m)
-      bones[BONE.ROOT].rotation.set(0, this.ragdollSpin * tPelvis, 0);
-      bones[BONE.ROOT].position.set(
-        this.ragdollDir.x * 0.42 * tPelvis,
-        0,
-        this.ragdollDir.z * 0.48 * tPelvis
+    // =========================================================================
+    // 2. SECONDARY ARMOR / ARCANE GEAR INERTIA (WINGS, CRYSTALS, ASTROLABE HALO)
+    // =========================================================================
+    const tgtPitch = THREE.MathUtils.clamp(localVz * 0.095, -0.55, 0.85);
+    const tgtRoll = THREE.MathUtils.clamp(yawRate * 0.11 + localVx * 0.06, -0.65, 0.65);
+    const tgtBounce = THREE.MathUtils.clamp(-localVy * 0.085, -0.65, 0.75);
+    this.gearSway.pitch = THREE.MathUtils.clamp(stepSpring(this.gearPitch, tgtPitch, 11.5, 0.62, safeDt), -0.8, 1.0);
+    this.gearSway.roll = THREE.MathUtils.clamp(stepSpring(this.gearRoll, tgtRoll, 11.0, 0.60, safeDt), -0.85, 0.85);
+    this.gearSway.bounce = THREE.MathUtils.clamp(stepSpring(this.gearBounce, tgtBounce, 12.5, 0.56, safeDt), -0.85, 0.95);
+
+    // =========================================================================
+    // 3. WORLD-SPACE PBD / VERLET CLOTH SIMULATION + 4 BODY-CAPSULE COLLISIONS
+    // =========================================================================
+    rig.rootGroup.updateMatrixWorld(true);
+    bones[BONE.CAPE_1].getWorldPosition(this.tmpAnchor);
+
+    // Detect teleports (Phase Blink / Respawn) & snap cleanly without stretching
+    if (!this.clothInitialized || this.clothNodes[0].distanceToSquared(this.tmpAnchor) > 3.6) {
+      this.resetClothToRig(rig);
+    }
+
+    // Update live anatomical body-collision capsules from current animated/ragdoll bones!
+    const rScale = isTemplar ? 1.0 : 0.84;
+    bones[BONE.SPINE_1].getWorldPosition(this.bodyCapsules[0].a);
+    bones[BONE.SPINE_3].getWorldPosition(this.bodyCapsules[0].b);
+    this.bodyCapsules[0].radius = 0.215 * rScale;
+
+    bones[BONE.PELVIS].getWorldPosition(this.bodyCapsules[1].a);
+    this.bodyCapsules[1].a.y -= 0.05;
+    bones[BONE.SPINE_1].getWorldPosition(this.bodyCapsules[1].b);
+    this.bodyCapsules[1].radius = 0.21 * rScale;
+
+    bones[BONE.THIGH_L].getWorldPosition(this.bodyCapsules[2].a);
+    bones[BONE.CALF_L].getWorldPosition(this.bodyCapsules[2].b);
+    this.bodyCapsules[2].radius = 0.145 * rScale;
+
+    bones[BONE.THIGH_R].getWorldPosition(this.bodyCapsules[3].a);
+    bones[BONE.CALF_R].getWorldPosition(this.bodyCapsules[3].b);
+    this.bodyCapsules[3].radius = 0.145 * rScale;
+
+    // Back-direction vector in world space (used for gentle aerodynamic wake & anti-front-clipping bias)
+    bones[BONE.SPINE_3].getWorldQuaternion(this.tmpParentQuat);
+    this.tmpHeroFwd.set(0, 0, 1).applyQuaternion(this.tmpParentQuat).normalize();
+    this.tmpBackDir.copy(this.tmpHeroFwd).multiplyScalar(-1);
+
+    // Pin root node P0 to shoulder clasp
+    this.prevNodes[0].copy(this.clothNodes[0]);
+    this.clothNodes[0].copy(this.tmpAnchor);
+
+    const worldVx = opts?.worldVx ?? 0;
+    const worldVz = opts?.worldVz ?? 0;
+    const damping = isDead ? 0.91 : 0.955;
+    const dtSq = safeDt * safeDt;
+
+    // Step Verlet integration for P1..P4
+    for (let i = 1; i <= 4; i++) {
+      const cur = this.clothNodes[i];
+      const prev = this.prevNodes[i];
+
+      const vx = (cur.x - prev.x) * damping;
+      const vy = (cur.y - prev.y) * damping;
+      const vz = (cur.z - prev.z) * damping;
+      prev.copy(cur);
+
+      // Gravity + subtle sunlit courtyard breeze + aerodynamic wake behind sprinting champion!
+      const gust = Math.sin(timeSec * 2.5 - i * 0.95) * 1.15 + Math.cos(timeSec * 4.3 - i * 1.3) * 0.55;
+      const flutter = Math.sin(timeSec * 5.8 - i * 1.45) * (0.55 + Math.min(Math.hypot(worldVx, worldVz) * 0.25, 2.4));
+
+      this.tmpAccel.set(
+        0.55 + gust * 0.45 - worldVx * 0.42 + this.tmpBackDir.x * (1.35 + flutter * 0.35),
+        -9.81 + Math.max(0, -localVy * 0.45),
+        -0.35 + gust * 0.35 - worldVz * 0.42 + this.tmpBackDir.z * (1.35 + flutter * 0.35)
       );
 
-      const restPelvisY = rig.restPositions[BONE.PELVIS]?.y ?? rig.hipHeight;
-      bones[BONE.PELVIS].position.set(
-        0,
-        THREE.MathUtils.lerp(restPelvisY, 0.21, tPelvis),
-        0
-      );
-      bones[BONE.PELVIS].rotation.order = 'YXZ';
-      bones[BONE.PELVIS].rotation.x = fallSign * 1.46 * tPelvis;
-      bones[BONE.PELVIS].rotation.z = this.ragdollDir.x * 0.46 * tPelvis;
-      bones[BONE.PELVIS].rotation.y = s * 0.22 * tPelvis;
+      // Couple directly to live radial spell explosions & Aether Singularity vortices!
+      if (physics) {
+        physics.sampleForceFieldAt(cur, this.tmpFieldAccel);
+        this.tmpAccel.add(this.tmpFieldAccel);
+      }
 
-      // Staggered torso curl & whiplash along impact torque
-      bones[BONE.SPINE_1].rotation.set(fallSign * 0.16 * tSpine, s * 0.12 * tSpine, this.ragdollDir.x * 0.14 * tSpine);
-      bones[BONE.SPINE_2].rotation.set(fallSign * 0.18 * tSpine, s * 0.15 * tSpine, this.ragdollDir.x * 0.16 * tSpine);
-      bones[BONE.SPINE_3].rotation.set(fallSign * 0.14 * tHead, s * 0.10 * tHead, this.ragdollDir.x * 0.12 * tHead);
-      bones[BONE.NECK].rotation.set(-fallSign * 0.24 * tHead, s * 0.28 * tHead, s * 0.22 * tHead);
-      bones[BONE.HEAD].rotation.set(-fallSign * 0.18 * tHead, s * 0.34 * tHead, s * 0.18 * tHead);
+      // Add subtle side whip on sharp yaw turns
+      if (!isDead && Math.abs(yawRate) > 0.1) {
+        const sideX = -this.tmpHeroFwd.z;
+        const sideZ = this.tmpHeroFwd.x;
+        const whip = THREE.MathUtils.clamp(yawRate * 1.15, -5.5, 5.5) * (0.4 + i * 0.22);
+        this.tmpAccel.x += sideX * whip;
+        this.tmpAccel.z += sideZ * whip;
+      }
 
-      // Asymmetric knee buckle & leg splay (legs fold naturally instead of sticking rigidly straight!)
-      bones[BONE.THIGH_L].rotation.set(
-        (fallSign < 0 ? -0.35 : 0.45) * tKnee,
-        0.16 * tLimbs,
-        (s > 0 ? 0.28 : 0.12) * tLimbs
-      );
-      bones[BONE.CALF_L].rotation.set((s > 0 ? 1.18 : 0.58) * tKnee, 0, 0);
-      bones[BONE.FOOT_L].rotation.set(0.32 * tLimbs, 0, 0);
+      cur.x += vx + this.tmpAccel.x * dtSq;
+      cur.y += vy + this.tmpAccel.y * dtSq;
+      cur.z += vz + this.tmpAccel.z * dtSq;
+    }
 
-      bones[BONE.THIGH_R].rotation.set(
-        (fallSign < 0 ? -0.52 : 0.28) * tKnee,
-        -0.18 * tLimbs,
-        (s > 0 ? -0.14 : -0.32) * tLimbs
-      );
-      bones[BONE.CALF_R].rotation.set((s > 0 ? 0.52 : 1.14) * tKnee, 0, 0);
-      bones[BONE.FOOT_R].rotation.set(0.28 * tLimbs, 0, 0);
+    // 4 Gauss-Seidel Constraint Solver Iterations (Distance + 4 Body Capsules + Ground Floor!)
+    const heroGroundY = physics
+      ? physics.sampleGroundHeight(this.tmpAnchor.x, this.tmpAnchor.z, this.tmpAnchor.y + 0.5)
+      : rig.rootGroup.position.y;
 
-      // Relaxed splayed shoulders, arms & bent elbows resting across the stone
-      bones[BONE.CLAVICLE_L].rotation.set(0, 0, 0.18 * tLimbs);
-      bones[BONE.UPPERARM_L].rotation.set(-fallSign * 0.32 * tLimbs, 0.24 * tLimbs, 1.18 * tLimbs);
-      bones[BONE.LOWERARM_L].rotation.set(-0.62 * tLimbs, 0.15 * tLimbs, 0.18 * tLimbs);
+    for (let iter = 0; iter < 4; iter++) {
+      this.clothNodes[0].copy(this.tmpAnchor);
 
-      bones[BONE.CLAVICLE_R].rotation.set(0, 0, -0.18 * tLimbs);
-      bones[BONE.UPPERARM_R].rotation.set(-fallSign * 0.45 * tLimbs, -0.28 * tLimbs, -1.04 * tLimbs);
-      bones[BONE.LOWERARM_R].rotation.set(-0.48 * tLimbs, -0.18 * tLimbs, -0.14 * tLimbs);
-
-      // Drape cape smoothly flat over the stone flagstones
-      const capeBones = [BONE.CAPE_1, BONE.CAPE_2, BONE.CAPE_3, BONE.CAPE_4];
+      // A. Distance constraints along P0 -> P1 -> P2 -> P3 -> P4 (zero rubbery stretch!)
       for (let i = 0; i < 4; i++) {
-        const drapeX = fallSign < 0 ? 0.12 * tLimbs : (0.55 - i * 0.1) * tLimbs;
-        const drapeZ = s * (0.08 + i * 0.04) * tLimbs;
-        bones[capeBones[i]].rotation.set(drapeX, 0, drapeZ);
-        if (rig.capeMirrorBones && rig.capeMirrorBones[i]) {
-          rig.capeMirrorBones[i].rotation.set(drapeX, 0, drapeZ);
+        const a = this.clothNodes[i];
+        const b = this.clothNodes[i + 1];
+        this.tmpDiff.copy(b).sub(a);
+        const dist = this.tmpDiff.length();
+        if (dist < 1e-5) {
+          b.copy(a).addScaledVector(DOWN_Y, this.segLengths[i]);
+          continue;
+        }
+        const err = (dist - this.segLengths[i]) / dist;
+        if (i === 0) {
+          b.addScaledVector(this.tmpDiff, -err);
+        } else {
+          a.addScaledVector(this.tmpDiff, err * 0.16);
+          b.addScaledVector(this.tmpDiff, -err * 0.84);
         }
       }
-      return;
-    }
 
-    // 2. Critically Damped Hit-Flinch Additive Spine Impulse
-    const fPitch = THREE.MathUtils.clamp(stepSpring(this.flinchPitch, 0, 18, 0.62, safeDt), -0.42, 0.42);
-    const fRoll = THREE.MathUtils.clamp(stepSpring(this.flinchRoll, 0, 16, 0.65, safeDt), -0.35, 0.35);
-    bones[BONE.SPINE_2].rotation.x += fPitch * 0.55;
-    bones[BONE.SPINE_3].rotation.x += fPitch * 0.45;
-    bones[BONE.SPINE_2].rotation.z += fRoll * 0.55;
-    bones[BONE.SPINE_3].rotation.z += fRoll * 0.45;
+      // A2. Gentle Damask Cloth Bend-Stiffness (keeps hem curving gracefully without J-hook tip kinks!)
+      if (!isDead) {
+        for (let i = 1; i <= 3; i++) {
+          const prevNode = this.clothNodes[i - 1];
+          const midNode = this.clothNodes[i];
+          const nextNode = this.clothNodes[i + 1];
+          this.tmpAB.copy(midNode).sub(prevNode);
+          const parentLen = this.tmpAB.length();
+          if (parentLen > 1e-4) {
+            this.tmpAB.divideScalar(parentLen);
+            // Ideal straight-continuation point slightly weighted toward gravity
+            this.tmpClosest
+              .copy(midNode)
+              .addScaledVector(this.tmpAB, this.segLengths[i] * 0.88)
+              .addScaledVector(DOWN_Y, this.segLengths[i] * 0.14);
+            nextNode.lerp(this.tmpClosest, 0.24);
+          }
+        }
+      }
 
-    // 3. Multi-Bone Flowing Cape / Battlemage Mantle Spring Physics (cape_01..04)
-    // Remember: cape hangs down (-Y). Positive rotation.x lifts cape backward (-Z)!
-    const forwardBillow = THREE.MathUtils.clamp(localVz * 0.085, -0.06, 0.65);
-    const fallUpdraft = THREE.MathUtils.clamp(-localVy * 0.055, -0.15, 0.42);
-    const turnWhip = THREE.MathUtils.clamp(yawRate * 0.085 + localVx * 0.045, -0.45, 0.45);
-    const windBase = 0.09 + Math.sin(timeSec * 2.4) * 0.045 + Math.cos(timeSec * 4.1) * 0.025;
+      // B. 4 Live Anatomical Body-Capsule Collision Projections (prevents cloth slicing through back/legs!)
+      for (let i = 1; i <= 4; i++) {
+        const node = this.clothNodes[i];
+        for (let c = 0; c < this.bodyCapsules.length; c++) {
+          const cap = this.bodyCapsules[c];
+          this.tmpAB.copy(cap.b).sub(cap.a);
+          const abLenSq = this.tmpAB.lengthSq();
+          const t =
+            abLenSq > 1e-6
+              ? THREE.MathUtils.clamp(this.tmpAP.copy(node).sub(cap.a).dot(this.tmpAB) / abLenSq, 0, 1)
+              : 0;
+          this.tmpClosest.copy(cap.a).addScaledVector(this.tmpAB, t);
+          this.tmpDiff.copy(node).sub(this.tmpClosest);
+          const dist = this.tmpDiff.length();
+          if (dist < cap.radius) {
+            if (dist < 1e-4) {
+              node.copy(this.tmpClosest).addScaledVector(this.tmpBackDir, cap.radius + 0.008);
+            } else {
+              // Push cleanly outside capsule, gently nudging toward back side if node tries to wrap forward
+              this.tmpDiff.divideScalar(dist);
+              const fwdDot = this.tmpDiff.dot(this.tmpHeroFwd);
+              if (fwdDot > 0.25 && !isDead) {
+                this.tmpDiff.addScaledVector(this.tmpBackDir, fwdDot * 1.45).normalize();
+              }
+              node.copy(this.tmpClosest).addScaledVector(this.tmpDiff, cap.radius + 0.006);
+            }
+          }
+        }
 
-    const capeBones = [BONE.CAPE_1, BONE.CAPE_2, BONE.CAPE_3, BONE.CAPE_4];
-    for (let i = 0; i < 4; i++) {
-      const segWave = Math.sin(timeSec * 4.2 - i * 1.15) * (0.04 + forwardBillow * 0.16);
-      const targetPitch =
-        (i === 0 ? 0.14 + forwardBillow * 0.85 + fallUpdraft * 0.65 : 0.05 + forwardBillow * 0.28 + fallUpdraft * 0.3) +
-        windBase * (0.6 + i * 0.22) +
-        segWave;
-      const targetRoll = turnWhip * (0.55 + i * 0.2) + Math.cos(timeSec * 2.9 - i * 0.9) * 0.045;
-
-      const omega = 13.5 - i * 1.6;
-      const zeta = 0.58 + i * 0.06;
-      const px = THREE.MathUtils.clamp(stepSpring(this.capePitch[i], targetPitch, omega, zeta, safeDt), -0.06, 1.05);
-      const rz = THREE.MathUtils.clamp(stepSpring(this.capeRoll[i], targetRoll, omega * 0.9, zeta, safeDt), -0.58, 0.58);
-
-      const cb = bones[capeBones[i]];
-      cb.rotation.order = 'YXZ';
-      cb.rotation.x = px;
-      cb.rotation.z = rz;
-      cb.rotation.y = rz * 0.35;
-
-      // Mirror spring rotations onto attached sculpted 4-bone crimson cape SkinnedMesh!
-      if (rig.capeMirrorBones && rig.capeMirrorBones[i]) {
-        const mb = rig.capeMirrorBones[i];
-        mb.rotation.order = 'YXZ';
-        mb.rotation.x = px;
-        mb.rotation.z = rz;
-        mb.rotation.y = rz * 0.35;
+        // C. Flagstone / Stair Floor Constraint (cape drapes naturally across stone!)
+        const minFloorY = heroGroundY + 0.055;
+        if (node.y < minFloorY) {
+          node.y = minFloorY;
+        }
       }
     }
+
+    // Measure final post-constraint capsule clearance (telemetry for automated anti-clip verification)
+    let minClear = 1.0;
+    for (let i = 1; i <= 4; i++) {
+      const node = this.clothNodes[i];
+      for (let c = 0; c < this.bodyCapsules.length; c++) {
+        const cap = this.bodyCapsules[c];
+        this.tmpAB.copy(cap.b).sub(cap.a);
+        const abLenSq = this.tmpAB.lengthSq();
+        const t =
+          abLenSq > 1e-6
+            ? THREE.MathUtils.clamp(this.tmpAP.copy(node).sub(cap.a).dot(this.tmpAB) / abLenSq, 0, 1)
+            : 0;
+        this.tmpClosest.copy(cap.a).addScaledVector(this.tmpAB, t);
+        const clear = node.distanceTo(this.tmpClosest) - cap.radius;
+        if (clear < minClear) minClear = clear;
+      }
+    }
+    this.minCapsuleClearance = minClear;
+
+    // =========================================================================
+    // 4. CONVERT WORLD VERLET CHAIN P0..P4 -> LOCAL CAPE_1..4 & MIRROR QUATS
+    // =========================================================================
+    for (let i = 0; i < 4; i++) {
+      const cb = bones[CAPE_BONES[i]];
+      const parent = cb.parent;
+      if (!parent) continue;
+      parent.updateMatrixWorld(true);
+      parent.getWorldQuaternion(this.tmpParentQuat);
+
+      this.tmpDiff.copy(this.clothNodes[i + 1]).sub(this.clothNodes[i]);
+      if (this.tmpDiff.lengthSq() < 1e-6) {
+        this.tmpDiff.copy(DOWN_Y);
+      } else {
+        this.tmpDiff.normalize();
+      }
+
+      // Express world segment vector in parent bone local space & align bind -Y onto it!
+      this.tmpLocalDir.copy(this.tmpDiff).applyQuaternion(this.tmpParentQuat.clone().invert()).normalize();
+      this.tmpBoneQuat.setFromUnitVectors(DOWN_Y, this.tmpLocalDir);
+      cb.quaternion.copy(this.tmpBoneQuat);
+      cb.updateMatrixWorld(true);
+
+      // Mirror exact quaternion onto attached sculpted 4-bone crimson damask cape SkinnedMesh!
+      if (rig.capeMirrorBones && rig.capeMirrorBones[i]) {
+        rig.capeMirrorBones[i].quaternion.copy(this.tmpBoneQuat);
+      }
+    }
+
+    return this.gearSway;
   }
 }
